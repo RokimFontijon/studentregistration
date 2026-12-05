@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role="img" aria-label="PUP">
+  <circle cx="100" cy="100" r="97" fill="#F2B705"/>
+  <circle cx="100" cy="100" r="89" fill="#800000"/>
+  <circle cx="100" cy="100" r="80" fill="none" stroke="#F2B705" stroke-width="2"/>
+  <path d="M100 30 C113 52 130 62 130 86 C130 106 117 117 100 117 C83 117 70 106 70 86 C70 68 84 60 92 44 C94 55 98 60 103 61 C100 51 99 41 100 30 Z" fill="#F2B705"/>
+  <path d="M100 66 C107 76 114 80 114 92 C114 102 108 108 100 108 C92 108 86 102 86 92 C86 84 92 80 96 72 C97 77 99 79 101 79 C100 74 100 70 100 66 Z" fill="#800000"/>
+  <text x="100" y="156" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-weight="700" font-size="42" letter-spacing="4" fill="#FFFFFF">PUP</text>
+  <rect x="64" y="166" width="72" height="3" rx="1.5" fill="#F2B705"/>
+</svg>
