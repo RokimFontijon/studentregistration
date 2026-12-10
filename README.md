@@ -1,58 +1,91 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# PUP Online Requirements System (Laravel)
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+The same system as the Node version, rebuilt on Laravel: students register and upload Form 137, PSA Birth Certificate, Good Moral Certificate and Medical Certificate; the registrar verifies each one against a checklist; when all four are verified the student is cleared for enrollment and a clearance slip is issued. The public tracker shows status by reference code only. The frontend and the JSON API are unchanged, so the pages behave the same.
 
-## About Laravel
+This folder holds only the project-specific files. It goes on top of a fresh Laravel project (Laravel 11 or newer).
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+## Setup
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+You need PHP 8.2+, Composer, and the usual PHP extensions (sqlite3 or pdo_sqlite, mbstring, fileinfo). In VS Code's terminal:
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+1. Create a fresh Laravel project and go into it:
 
-## Learning Laravel
+       composer create-project laravel/laravel pup-ros
+       cd pup-ros
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
+2. Copy everything from this folder into pup-ros. When asked, replace these three existing files: `routes/web.php`, `app/Models/User.php`, `database/seeders/DatabaseSeeder.php`.
 
-In addition, [Laracasts](https://laracasts.com) contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+3. Open `.env` and append the lines from `env-additions.txt`.
 
-You can also watch bite-sized lessons with real-world projects on [Laravel Learn](https://laravel.com/learn), where you will be guided through building a Laravel application from scratch while learning PHP fundamentals.
+4. Raise PHP's upload limit. PHP ships with a 2 MB limit and the system accepts 5 MB. Run `php --ini` to find your php.ini, then set:
 
-## Agentic Development
+       upload_max_filesize = 6M
+       post_max_size = 8M
 
-Laravel's predictable structure and conventions make it ideal for AI coding agents like Claude Code, Cursor, and GitHub Copilot. Install [Laravel Boost](https://laravel.com/docs/ai) to supercharge your AI workflow:
+5. Create the tables and the first registrar, then start the server:
 
-```bash
-composer require laravel/boost --dev
+       php artisan migrate --seed
+       php artisan serve
 
-php artisan boost:install
-```
+Open http://localhost:8000. The registrar's email and generated password are printed once by the `migrate --seed` step. To set your own or reset it later:
 
-Boost provides your agent 15+ tools and skills that help agents build Laravel applications while following best practices.
+    php artisan pup:create-registrar registrar@pup.edu.ph "Registrar Name" "a-long-password"
 
-## Contributing
+The database is SQLite by default (a file at `database/database.sqlite`). To use MySQL or PostgreSQL, change the `DB_` lines in `.env` before running `migrate`.
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+## Test it
 
-## Code of Conduct
+    php artisan test
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+Runs 18 feature tests through the real routes: registration, uploads and file-signature checks, the review queue, return and correction, verification, clearance, the at-risk flag, reminders, the public tracker, and the access rules.
 
-## Security Vulnerabilities
+## Requirements are no longer fixed at four
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+The list of things a student must submit lives in the `requirements` table (Form 137, PSA, Good Moral, Medical, and a 2x2 ID photo to start). Each row has a name, purpose, the checklist the registrar ticks, whether it accepts only images, and whether it is active.
 
-## License
+- Students see every active requirement. A requirement added later appears on their page the next time they open it, and the progress bar adjusts.
+- A student is cleared when every active requirement is verified. Students who were already cleared keep their clearance.
+- The student page shows one progress bar (verified requirements out of the total) and a Remove button for files that are in review or sent back. Verified files cannot be removed.
+- Next step planned: a registrar screen to add, edit and switch off requirements, and to ask a single student for an extra document.
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+## How it follows the flowchart
+
+| Flowchart step | Route (controller method) |
+|---|---|
+| Register, get a reference code like PUPC-26-0001 | POST /api/auth/register (AuthController@register) |
+| Upload the four requirements (PDF, JPG, PNG, up to 5 MB) | POST /api/my/documents/{type} (StudentController@upload) |
+| Review queue, oldest first | GET /api/registrar/queue (RegistrarController@queue) |
+| Valid? No: send back with remarks, student notified | POST /api/registrar/documents/{id}/return |
+| Yes: mark Verified, logged in the audit trail | POST /api/registrar/documents/{id}/verify |
+| All 4 verified: cleared, clearance slip issued | Automatic, inside the verify transaction |
+| Near deadline or stalled 14+ days: At risk, reminder | Computed on read (Requirements::riskReasons), POST /api/registrar/applicants/{id}/remind |
+| Public tracker, status only | GET /api/track/{ref} (PublicController@track) |
+
+## Project layout
+
+    routes/web.php                       All routes: the page, the /api routes, role groups
+    app/Http/Controllers/                PublicController, AuthController, StudentController, RegistrarController
+    app/Http/Middleware/                 EnsureRole (student/registrar), ApiRateLimit, SecurityHeaders
+    app/Models/                          User, Applicant, Document, Notice, AuditLog, Setting
+    app/Support/Requirements.php         Business rules: document types, checklists, at-risk and status rules
+    app/Support/Files.php                File signature check and file download
+    app/Console/Commands/CreateRegistrar.php
+    config/pup.php                       Deadline and first-registrar settings
+    database/migrations/                 Role column on users, applicants, documents, notices, audit_logs, settings
+    database/seeders/DatabaseSeeder.php  First registrar and default deadline
+    resources/views/app.blade.php        The page
+    public/assets/                       app.css and app.js (frontend)
+    tests/Feature/RequirementsFlowTest.php
+
+## Security built in
+
+- Passwords hashed by Laravel (bcrypt). Sessions use Laravel's session cookie: HttpOnly, SameSite=Strict, 7 days.
+- Role checks on every route group. A student can only read their own files. Only the registrar can use /api/registrar.
+- CSRF protection is Laravel's own: the frontend sends the XSRF-TOKEN cookie back in the X-XSRF-TOKEN header.
+- Uploads are checked by file signature, stored privately under random names in `storage/app` (not in `public`), and served with `nosniff`.
+- Login, registration and tracker lookups are rate limited. The strict content security policy applies to the page and the API.
+
+## Not included (decide before real use)
+
+- Email or SMS. Notices appear inside the student's account only. The place to add sending is `Notice::send()` in `app/Models/Notice.php`.
+- Password reset for students, virus scanning of uploads, and Data Privacy Act compliance (consent text, retention rules). These records are sensitive personal data.

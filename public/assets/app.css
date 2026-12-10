@@ -186,3 +186,15 @@ body.has-photo{background:linear-gradient(180deg,rgba(70,0,0,.62),rgba(40,0,0,.7
 .auth-side .logo,.brand .logo{filter:drop-shadow(0 2px 6px rgba(0,0,0,.35))}
 .auth-side .logo{width:112px;height:112px}
 @media (max-width:760px){.auth-side .logo{width:84px;height:84px}}
+
+/* student progress bar */
+.progress-box{display:flex;flex-direction:column;gap:8px;margin:6px 0 4px}
+.progress-head{display:flex;align-items:baseline;gap:10px}
+.progress-head .pct{font:700 2rem var(--font-display);color:var(--accent);line-height:1}
+.progress{-webkit-appearance:none;appearance:none;width:100%;height:14px;border:0;border-radius:999px;overflow:hidden;background:var(--idle-bg)}
+.progress::-webkit-progress-bar{background:var(--idle-bg);border-radius:999px}
+.progress::-webkit-progress-value{background:linear-gradient(90deg,var(--accent),var(--gold));border-radius:999px;transition:width .5s ease}
+.progress::-moz-progress-bar{background:linear-gradient(90deg,var(--accent),var(--gold));border-radius:999px}
+.progress[value="100"]::-webkit-progress-value{background:var(--ok)}
+.progress[value="100"]::-moz-progress-bar{background:var(--ok)}
+.progress-legend{margin:0}

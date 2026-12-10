@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\Applicant;
 use App\Models\Document;
+use App\Models\Requirement;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -24,35 +25,84 @@ class Requirements
         'Bachelor of Elementary Education',
     ];
 
-    public const DOC_TYPES = [
-        ['type' => 'form137', 'name' => 'Form 137', 'purpose' => 'Verifies the student’s academic history',
-            'checklist' => ['Learner’s name matches the PSA birth certificate', 'Grades are complete for every school year', 'Registrar’s signature and school seal are present']],
-        ['type' => 'psa', 'name' => 'PSA Birth Certificate', 'purpose' => 'Verifies identity, date of birth and personal details',
-            'checklist' => ['Name and birth date are clear and readable', 'Printed on PSA security paper', 'Details match what the student registered']],
-        ['type' => 'goodmoral', 'name' => 'Good Moral Certificate', 'purpose' => 'Documents the student’s conduct at their previous school',
-            'checklist' => ['Issued by the student’s previous school', 'Signed by the school head or guidance counselor', 'Issue date is within the current school year']],
-        ['type' => 'medical', 'name' => 'Medical Certificate', 'purpose' => 'Provides the health documentation required by the school',
-            'checklist' => ['Issued and signed by a licensed physician', 'States the student is fit for school', 'Issued within the last 6 months']],
-    ];
+    private static ?Collection $catalog = null;
+
+    /** All requirements (active or not), in display order, keyed by key. */
+    public static function catalog(): Collection
+    {
+        return self::$catalog ??= Requirement::orderBy('sort_order')->orderBy('id')->get()->keyBy('key');
+    }
+
+    /** Call after changing the requirements table. */
+    public static function flush(): void
+    {
+        self::$catalog = null;
+    }
+
+    private static function shape(Requirement $r): array
+    {
+        return [
+            'type' => $r->key, 'name' => $r->name, 'purpose' => $r->purpose ?? '',
+            'checklist' => $r->checklist ?? [], 'accepts' => $r->accepts,
+        ];
+    }
+
+    /** What every student is asked for: active requirements marked for all students. */
+    public static function types(): array
+    {
+        return self::catalog()->filter(fn ($r) => $r->active && $r->for_all)->map(fn ($r) => self::shape($r))->values()->all();
+    }
 
     public static function typeKeys(): array
     {
-        return array_column(self::DOC_TYPES, 'type');
+        return array_column(self::types(), 'type');
+    }
+
+    /** Every active requirement, including ones asked from specific students only. */
+    public static function activeKeys(): array
+    {
+        return self::catalog()->filter(fn ($r) => $r->active)->keys()->all();
     }
 
     public static function spec(string $type): ?array
     {
-        foreach (self::DOC_TYPES as $s) {
-            if ($s['type'] === $type) {
-                return $s;
-            }
-        }
-        return null;
+        $r = self::catalog()->get($type);
+        return $r ? self::shape($r) : null;
     }
 
     public static function docName(string $type): string
     {
         return self::spec($type)['name'] ?? $type;
+    }
+
+    /** Documents that currently count: their requirement is still active. Sorted like the catalog. */
+    public static function applicableDocs(Collection $docs): Collection
+    {
+        $active = array_flip(self::activeKeys());
+        $order = self::catalog()->keys()->flip();
+        return $docs->filter(fn ($d) => isset($active[$d->type]))
+            ->sortBy(fn ($d) => sprintf('%05d-%08d', $order[$d->type] ?? 99999, $d->id))->values();
+    }
+
+    /**
+     * Makes sure students have a (blank) document row for every active requirement.
+     * Students who are already cleared keep what they were cleared under.
+     */
+    public static function syncDocuments(?Applicant $only = null): void
+    {
+        $keys = self::typeKeys();
+        $applicants = $only ? collect([$only]) : Applicant::whereNull('cleared_at')->get(['id', 'cleared_at']);
+        $applicants = $applicants->filter(fn ($a) => !$a->cleared_at);
+        if ($applicants->isEmpty() || !$keys) {
+            return;
+        }
+        $have = Document::whereIn('applicant_id', $applicants->pluck('id'))->get(['applicant_id', 'type'])
+            ->groupBy('applicant_id')->map(fn ($g) => $g->pluck('type')->all());
+        foreach ($applicants as $a) {
+            foreach (array_diff($keys, $have->get($a->id, [])) as $type) {
+                Document::create(['applicant_id' => $a->id, 'type' => $type]);
+            }
+        }
     }
 
     /** A date-only deadline ("2026-11-30") ends at 23:59 Philippine time. */
@@ -77,6 +127,7 @@ class Requirements
         if ($a->cleared_at) {
             return [];
         }
+        $docs = self::applicableDocs($docs);
         $reasons = [];
         $idle = (int) floor(($now->getTimestamp() - $a->touched_at->getTimestamp()) / self::DAY);
         if ($idle >= self::STALL_DAYS) {
@@ -97,6 +148,7 @@ class Requirements
         if ($a->cleared_at) {
             return ['label' => 'Cleared for enrollment', 'tone' => 'ok'];
         }
+        $docs = self::applicableDocs($docs);
         $st = $docs->pluck('status')->all();
         if (in_array('returned', $st, true)) {
             return ['label' => 'Waiting on student', 'tone' => 'bad'];
@@ -115,23 +167,42 @@ class Requirements
 
     public static function docDto(Document $d): array
     {
+        $spec = self::spec($d->type);
         return [
             'id' => $d->id, 'type' => $d->type, 'name' => self::docName($d->type), 'status' => $d->status,
+            'purpose' => $spec['purpose'] ?? '', 'accepts' => $spec['accepts'] ?? 'any',
             'fileName' => $d->original_name, 'size' => $d->size,
             'submittedAt' => self::ms($d->submitted_at), 'reviewedAt' => self::ms($d->reviewed_at),
             'remarks' => $d->status === 'returned' ? $d->remarks : null,
+            'removable' => in_array($d->status, ['submitted', 'returned'], true),
+        ];
+    }
+
+    public static function progress(Applicant $a, Collection $docs): array
+    {
+        $total = $docs->count();
+        $verified = $docs->where('status', 'verified')->count();
+        return [
+            'verified' => $verified,
+            'submitted' => $docs->where('status', 'submitted')->count(),
+            'returned' => $docs->where('status', 'returned')->count(),
+            'missing' => $docs->where('status', 'missing')->count(),
+            'total' => $total,
+            'percent' => $a->cleared_at ? 100 : ($total ? (int) round($verified / $total * 100) : 0),
         ];
     }
 
     public static function applicantDto(Applicant $a, Collection $docs, Carbon $deadline): array
     {
-        $docs = $docs->sortBy('id')->values();
+        $docs = self::applicableDocs($docs);
+        $progress = self::progress($a, $docs);
         return [
             'id' => $a->id, 'ref' => $a->ref, 'name' => $a->user->name, 'email' => $a->user->email, 'program' => $a->program,
             'createdAt' => self::ms($a->created_at), 'touchedAt' => self::ms($a->touched_at),
             'clearedAt' => self::ms($a->cleared_at), 'remindedAt' => self::ms($a->reminded_at),
             'documents' => $docs->map(fn ($d) => self::docDto($d))->all(),
-            'verified' => $docs->where('status', 'verified')->count(),
+            'verified' => $progress['verified'],
+            'progress' => $progress,
             'status' => self::overallStatus($a, $docs),
             'risk' => self::riskReasons($a, $docs, $deadline),
         ];

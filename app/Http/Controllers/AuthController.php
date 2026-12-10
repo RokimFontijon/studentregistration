@@ -46,9 +46,7 @@ class AuthController extends Controller
             $user = User::create(['name' => $name, 'email' => $email, 'password' => $password, 'role' => 'student']);
             $ref = sprintf('PUPC-%s-%04d', date('y'), ((int) Applicant::max('id')) + 1);
             $a = Applicant::create(['user_id' => $user->id, 'ref' => $ref, 'program' => $program, 'touched_at' => now()]);
-            foreach (Requirements::typeKeys() as $type) {
-                $a->documents()->create(['type' => $type]);
-            }
+            Requirements::syncDocuments($a);
             AuditLog::record(['role' => 'student', 'name' => $name], $a, 'Registered and received a reference code');
             return [$user, $ref];
         });

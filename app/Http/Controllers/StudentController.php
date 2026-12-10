@@ -19,8 +19,9 @@ class StudentController extends Controller
 
     public function application(Request $request)
     {
-        $a = $request->user()->applicant()->with(['user', 'documents'])->first();
-        $dto = Requirements::applicantDto($a, $a->documents, Setting::deadline());
+        $a = $request->user()->applicant()->with('user')->first();
+        Requirements::syncDocuments($a);
+        $dto = Requirements::applicantDto($a, $a->documents()->get(), Setting::deadline());
         $dto['deadline'] = Setting::deadlineValue();
         $dto['clearance'] = $a->cleared_at ? ['number' => 'CS-' . $a->ref, 'issuedAt' => Requirements::ms($a->cleared_at)] : null;
         $dto['notices'] = $a->notices()->orderByDesc('id')->limit(20)->get()->map(fn ($n) => [
@@ -38,11 +39,12 @@ class StudentController extends Controller
 
     public function upload(Request $request, string $type)
     {
-        if (!in_array($type, Requirements::typeKeys(), true)) {
+        $a = $request->user()->applicant()->with('user')->first();
+        Requirements::syncDocuments($a);
+        $before = in_array($type, Requirements::activeKeys(), true) ? $a->documents()->where('type', $type)->first() : null;
+        if (!$before) {
             return Api::fail(404, 'Unknown document.');
         }
-        $a = $request->user()->applicant()->with('user')->first();
-        $before = $a->documents()->where('type', $type)->first();
         if ($before->status === 'verified') {
             return Api::fail(409, 'This document is already verified and cannot be replaced.');
         }
@@ -58,8 +60,9 @@ class StudentController extends Controller
             return Api::fail(400, 'Upload failed. Try again.');
         }
         $mime = Files::sniff($file->getRealPath());
-        if (!$mime) {
-            return Api::fail(400, 'Upload a PDF, JPG or PNG file.');
+        $imageOnly = (Requirements::spec($type)['accepts'] ?? 'any') === 'image';
+        if (!$mime || ($imageOnly && $mime === 'application/pdf')) {
+            return Api::fail(400, $imageOnly ? 'This requirement needs a JPG or PNG image.' : 'Upload a PDF, JPG or PNG file.');
         }
 
         $original = substr(preg_replace('/[^\w.\- ()]/', '_', basename((string) $file->getClientOriginalName() ?: 'upload')), 0, 120);
@@ -90,6 +93,44 @@ class StudentController extends Controller
             return Api::fail(409, 'This document is already verified and cannot be replaced.');
         }
         Files::remove($oldStored);
+        return response()->json(['ok' => true]);
+    }
+
+    /** Student removes a file they uploaded by mistake (works from any device, it is tied to the account). */
+    public function destroy(Request $request, string $type)
+    {
+        $a = $request->user()->applicant()->with('user')->first();
+        $out = DB::transaction(function () use ($a, $type) {
+            $d = $a->documents()->where('type', $type)->lockForUpdate()->first();
+            if (!$d) {
+                return ['notFound' => true];
+            }
+            if ($d->status === 'verified') {
+                return ['verified' => true];
+            }
+            if ($d->status === 'missing') {
+                return ['empty' => true];
+            }
+            $stored = $d->stored_name;
+            $d->update([
+                'status' => 'missing', 'original_name' => null, 'stored_name' => null, 'mime' => null, 'size' => null,
+                'submitted_at' => null, 'reviewed_at' => null, 'reviewed_by' => null, 'remarks' => null,
+            ]);
+            $a->bump();
+            AuditLog::record(['role' => 'student', 'name' => $a->user->name], $a, 'Removed their uploaded file for ' . Requirements::docName($type));
+            return ['stored' => $stored];
+        });
+
+        if (!empty($out['notFound'])) {
+            return Api::fail(404, 'Unknown document.');
+        }
+        if (!empty($out['verified'])) {
+            return Api::fail(409, 'This document is already verified and cannot be removed. Ask the registrar if something is wrong.');
+        }
+        if (!empty($out['empty'])) {
+            return Api::fail(409, 'There is no file to remove.');
+        }
+        Files::remove($out['stored']);
         return response()->json(['ok' => true]);
     }
 

@@ -31,6 +31,7 @@ Route::middleware(SecurityHeaders::class)->group(function () {
             Route::get('/application', [StudentController::class, 'application']);
             Route::post('/notices/read', [StudentController::class, 'readNotices']);
             Route::post('/documents/{type}', [StudentController::class, 'upload']);
+            Route::delete('/documents/{type}', [StudentController::class, 'destroy']);
             Route::get('/documents/{type}/file', [StudentController::class, 'myFile']);
         });
 

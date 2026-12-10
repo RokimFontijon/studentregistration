@@ -20,6 +20,7 @@ class RegistrarController extends Controller
     private function allApplicants(): array
     {
         $dl = Setting::deadline();
+        Requirements::syncDocuments();
         return Applicant::with(['user', 'documents'])->get()
             ->map(fn ($a) => Requirements::applicantDto($a, $a->documents, $dl))->all();
     }
@@ -28,7 +29,7 @@ class RegistrarController extends Controller
     {
         $list = collect($this->allApplicants());
         return response()->json([
-            'inQueue' => Document::where('status', 'submitted')->count(),
+            'inQueue' => Document::where('status', 'submitted')->whereIn('type', Requirements::activeKeys())->count(),
             'atRisk' => $list->filter(fn ($a) => count($a['risk']) > 0)->count(),
             'cleared' => $list->filter(fn ($a) => $a['clearedAt'])->count(),
             'applicants' => $list->count(),
@@ -39,13 +40,15 @@ class RegistrarController extends Controller
     // Flowchart: documents join the review queue, oldest first.
     public function queue()
     {
-        $rows = Document::with('applicant.user')->where('status', 'submitted')
+        $active = Requirements::activeKeys();
+        $rows = Document::with('applicant.user')->where('status', 'submitted')->whereIn('type', $active)
             ->orderBy('submitted_at')->orderBy('id')->get();
         return response()->json($rows->map(fn ($d) => [
             'id' => $d->id, 'type' => $d->type, 'fileName' => $d->original_name, 'size' => $d->size,
             'submittedAt' => Requirements::ms($d->submitted_at),
             'applicantId' => $d->applicant_id, 'ref' => $d->applicant->ref, 'program' => $d->applicant->program,
             'name' => $d->applicant->user->name, 'docName' => Requirements::docName($d->type),
+            'checklist' => Requirements::spec($d->type)['checklist'] ?? [],
         ])->values()->all());
     }
 
@@ -78,6 +81,9 @@ class RegistrarController extends Controller
             return Api::fail(404, 'Document not found.');
         }
         $spec = Requirements::spec($d0->type);
+        if (!$spec) {
+            return Api::fail(404, 'Requirement not found.');
+        }
         $checks = $request->input('checks');
         if (!is_array($checks) || count($checks) !== count($spec['checklist']) || !collect($checks)->every(fn ($c) => $c === true)) {
             return Api::fail(400, 'Complete every item on the verification checklist first.');
@@ -95,12 +101,15 @@ class RegistrarController extends Controller
             AuditLog::record($user, $a, 'Marked ' . Requirements::docName($d->type) . ' Verified');
             Notice::send($a->id, Requirements::docName($d->type) . ' was verified.');
 
-            // Flowchart: all 4 documents verified? -> cleared for enrollment, clearance slip issued
+            // Flowchart: every requirement verified? -> cleared for enrollment, clearance slip issued
+            Requirements::syncDocuments($a);
+            $docs = Requirements::applicableDocs($a->documents()->get());
             $cleared = false;
-            if ($a->documents()->where('status', 'verified')->count() === count(Requirements::typeKeys())) {
+            if ($docs->isNotEmpty() && $docs->every(fn ($x) => $x->status === 'verified')) {
+                $n = $docs->count();
                 $a->update(['cleared_at' => now()]);
-                AuditLog::record(self::SYSTEM, $a, 'All 4 documents verified. Cleared for enrollment, clearance slip issued');
-                Notice::send($a->id, 'All 4 documents are verified. You are cleared for enrollment. Your clearance slip is ready.');
+                AuditLog::record(self::SYSTEM, $a, "All {$n} requirements verified. Cleared for enrollment, clearance slip issued");
+                Notice::send($a->id, "All {$n} requirements are verified. You are cleared for enrollment. Your clearance slip is ready.");
                 $cleared = true;
             }
             return ['cleared' => $cleared];
@@ -149,13 +158,15 @@ class RegistrarController extends Controller
         if (!$a) {
             return Api::fail(404, 'Applicant not found.');
         }
+        Requirements::syncDocuments($a);
+        $a->load('documents');
         if (!Requirements::riskReasons($a, $a->documents, Setting::deadline())) {
             return Api::fail(409, 'This applicant is not flagged At risk.');
         }
         if ($a->reminded_at && now()->getTimestamp() - $a->reminded_at->getTimestamp() < Requirements::DAY) {
             return Api::fail(409, 'A reminder was already sent in the last 24 hours.');
         }
-        $need = $a->documents->filter(fn ($d) => in_array($d->status, ['missing', 'returned'], true))
+        $need = Requirements::applicableDocs($a->documents)->filter(fn ($d) => in_array($d->status, ['missing', 'returned'], true))
             ->map(fn ($d) => Requirements::docName($d->type))->values()->all();
         $user = $request->user();
         DB::transaction(function () use ($a, $need, $user) {

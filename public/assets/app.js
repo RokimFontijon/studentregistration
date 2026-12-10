@@ -16,7 +16,17 @@ var STATUS = { missing: ['Not uploaded', 'idle'], submitted: ['In review queue',
 var pill = function (label, tone) { return '<span class="pill ' + tone + '">' + esc(label) + '</span>'; };
 var docPill = function (s) { return pill(STATUS[s][0], STATUS[s][1]); };
 var tone = function (s) { var t = STATUS[s][1]; return t === 'idle' ? '' : t; };
-var bar = function (docs) { return '<div class="bar" aria-hidden="true">' + docs.map(function (d) { return '<i class="' + tone(d.status) + '"></i>'; }).join('') + '</div>'; };
+var progressHTML = function (a) {
+  var p = a.progress, parts = [];
+  if (p.verified) parts.push(p.verified + ' verified');
+  if (p.submitted) parts.push(p.submitted + ' in review');
+  if (p.returned) parts.push(p.returned + ' sent back');
+  if (p.missing) parts.push(p.missing + ' to upload');
+  return '<div class="progress-box"><div class="progress-head"><span class="pct">' + p.percent + '%</span>' +
+    '<span class="muted small">' + p.verified + ' of ' + p.total + ' requirements verified</span></div>' +
+    '<progress class="progress" max="100" value="' + p.percent + '" aria-label="Requirements verified">' + p.percent + '%</progress>' +
+    '<p class="small muted progress-legend">' + (parts.length ? parts.join(' &middot; ') : 'Nothing to upload yet') + '</p></div>';
+};
 
 var app = $('#app'), nav = $('#nav'), toastEl = $('#toast'), toastTimer;
 function toast(msg, isError) {
@@ -111,8 +121,8 @@ function studentHTML(a) {
   var h = '<section class="panel"><div class="row between start">' +
     '<div class="col tight grow"><h1 class="sm">' + esc(a.name) + '</h1><p class="muted">' + esc(a.program) + ' &middot; ' + esc(a.email) + '</p></div>' +
     '<div class="col tight"><span class="muted small">Your reference code</span><div class="code"><b>' + esc(a.ref) + '</b><button class="btn sm" type="button" data-act="copy" data-ref="' + esc(a.ref) + '">Copy</button></div></div></div>' +
-    bar(a.documents) +
-    '<div class="row between"><span class="small muted">' + a.verified + ' of 4 documents verified</span>' + pill(a.status.label, a.status.tone) + '</div></section>';
+    progressHTML(a) +
+    '<div class="row between"><span class="small muted">Deadline: ' + esc(fmtDeadline(a.deadline)) + '</span>' + pill(a.status.label, a.status.tone) + '</div></section>';
 
   if (a.clearance) {
     h += '<section class="slip"><h3>Clearance slip</h3><p class="no">' + esc(a.clearance.number) + '</p>' +
@@ -120,19 +130,21 @@ function studentHTML(a) {
       '<p class="small muted">Issued ' + esc(fmtDate(a.clearance.issuedAt)) + '. Show this slip, or your reference code, at enrollment.</p></section>';
   }
 
-  h += '<section class="panel"><h2>Your documents</h2><div class="docs">' + a.documents.map(function (d) {
+  h += '<section class="panel"><h2>Your requirements</h2><div class="docs">' + a.documents.map(function (d) {
     var label = d.status === 'returned' ? 'Upload corrected copy' : d.status === 'missing' ? 'Upload' : 'Replace file';
+    var accept = d.accepts === 'image' ? '.jpg,.jpeg,.png,image/jpeg,image/png' : '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png';
     var act = d.status === 'verified' ? '' :
       '<label class="btn sm file-btn' + (d.status === 'missing' || d.status === 'returned' ? ' primary' : '') + '" for="up-' + d.type + '">' + label +
-      '</label><input class="hidden-input" type="file" id="up-' + d.type + '" data-up="' + d.type + '" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png">';
+      '</label><input class="hidden-input" type="file" id="up-' + d.type + '" data-up="' + d.type + '" accept="' + accept + '">' +
+      (d.removable ? '<button class="btn sm danger" type="button" data-remove="' + d.type + '" data-name="' + esc(d.name) + '">Remove</button>' : '');
     var file = d.fileName
       ? '<span class="small"><a href="/api/my/documents/' + d.type + '/file" target="_blank" rel="noopener">' + esc(d.fileName) + '</a> <span class="muted">&middot; ' + size(d.size) + ' &middot; uploaded ' + esc(fmt(d.submittedAt)) + '</span></span>'
       : '';
-    var purpose = (cfg.documents.filter(function (x) { return x.type === d.type; })[0] || {}).purpose || '';
-    return '<div class="doc"><div class="meta"><b>' + esc(d.name) + '</b><span class="muted small">' + esc(purpose) + '</span>' + file + '</div>' +
+    var hint = d.accepts === 'image' ? ' JPG or PNG image only.' : '';
+    return '<div class="doc"><div class="meta"><b>' + esc(d.name) + '</b><span class="muted small">' + esc(d.purpose) + esc(hint ? (d.purpose ? ' ' : '') + hint.trim() : '') + '</span>' + file + '</div>' +
       '<div class="act">' + docPill(d.status) + act + '</div>' +
       (d.status === 'returned' ? '<div class="note"><b>Registrar remarks:</b> ' + esc(d.remarks) + '</div>' : '') + '</div>';
-  }).join('') + '</div><p class="muted small">Accepted files: PDF, JPG or PNG, up to 5 MB each. Document deadline: ' + esc(fmtDeadline(a.deadline)) + '.</p></section>';
+  }).join('') + '</div><p class="muted small">Accepted files: PDF, JPG or PNG, up to 5 MB each. Uploaded the wrong file? Use Remove, it works from any device you log in on.</p></section>';
 
   if (a.risk.length) {
     h += '<section class="panel"><div class="row">' + pill('Action needed', 'warn') + '</div><p>' + a.risk.map(esc).join('. ') + '. Upload what is missing so the registrar can finish your clearance.</p></section>';
@@ -179,7 +191,7 @@ function applicantRows(list) {
         : '<button class="btn sm" type="button" data-act="remind" data-id="' + a.id + '">Send reminder</button>';
     }
     return '<tr><td><b>' + esc(a.name) + '</b><br><span class="mono muted small">' + esc(a.ref) + '</span><br><span class="muted small">' + esc(a.program) + '</span></td>' +
-      '<td><div class="dots">' + a.documents.map(function (d) { return '<i class="' + tone(d.status) + '" title="' + esc(d.name + ': ' + STATUS[d.status][0]) + '"></i>'; }).join('') + '</div><span class="small muted">' + a.verified + ' of 4 verified</span></td>' +
+      '<td><div class="dots">' + a.documents.map(function (d) { return '<i class="' + tone(d.status) + '" title="' + esc(d.name + ': ' + STATUS[d.status][0]) + '"></i>'; }).join('') + '</div><span class="small muted">' + a.progress.verified + ' of ' + a.progress.total + ' verified</span></td>' +
       '<td>' + esc(agoText(a.touchedAt)) + '<br><span class="muted small">' + esc(fmt(a.touchedAt)) + '</span></td><td>' + st + '</td><td>' + act + '</td></tr>';
   }).join('');
 }
@@ -193,7 +205,7 @@ function auditItems(list) {
 function reviewPanel() {
   var cur = R.queue.filter(function (i) { return i.id === R.selId; })[0];
   if (!cur) return '<section class="panel"><div class="empty">Select a document from the queue to open its checklist.</div></section>';
-  var spec = cfg.documents.filter(function (d) { return d.type === cur.type; })[0];
+  var spec = { checklist: cur.checklist || [] };
   var cs = R.checks[cur.id] = R.checks[cur.id] || spec.checklist.map(function () { return false; });
   return '<section class="panel" id="review"><div class="col tight"><h2>' + esc(cur.docName) + '</h2>' +
     '<p class="muted small">' + esc(cur.name) + ' &middot; ' + esc(cur.program) + ' &middot; <span class="mono">' + esc(cur.ref) + '</span></p>' +
@@ -290,6 +302,14 @@ function guard(btn, promise, ok, onError) {
 
 /* ---------- events ---------- */
 document.addEventListener('click', function (e) {
+  var rm = e.target.closest('[data-remove]');
+  if (rm) {
+    if (!window.confirm('Remove your uploaded file for ' + rm.dataset.name + '? You can upload a new one afterwards.')) return;
+    guard(rm, api('/my/documents/' + rm.dataset.remove, { method: 'DELETE' }), function () {
+      toast('File removed. You can upload a new one.'); return render();
+    }, function (x) { toast(x.message, true); if (x.status === 409 || x.status === 401) render(); });
+    return;
+  }
   var b = e.target.closest('[data-act]'); if (!b) return;
   var act = b.dataset.act;
   if (act === 'logout') {
@@ -302,7 +322,7 @@ document.addEventListener('click', function (e) {
   else if (act === 'verify') {
     guard(b, api('/registrar/documents/' + R.selId + '/verify', { method: 'POST', body: { checks: R.checks[R.selId] } }), function (r) {
       delete R.checks[R.selId];
-      toast(r.cleared ? 'Verified. All 4 documents are done, so the clearance slip was issued.' : 'Document verified.');
+      toast(r.cleared ? 'Verified. Every requirement is done, so the clearance slip was issued.' : 'Document verified.');
       return render();
     });
   } else if (act === 'return') {

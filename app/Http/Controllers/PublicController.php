@@ -18,7 +18,7 @@ class PublicController extends Controller
     {
         return response()->json([
             'programs' => Requirements::PROGRAMS,
-            'documents' => Requirements::DOC_TYPES,
+            'documents' => Requirements::types(),
             'deadline' => Setting::deadlineValue(),
         ]);
     }
@@ -27,16 +27,18 @@ class PublicController extends Controller
     public function track(string $ref)
     {
         $ref = strtoupper(trim($ref));
-        $a = preg_match('/^PUPC-\d{2}-\d{4}$/', $ref) ? Applicant::with('documents')->where('ref', $ref)->first() : null;
+        $a = preg_match('/^PUPC-\d{2}-\d{4}$/', $ref) ? Applicant::where('ref', $ref)->first() : null;
         if (!$a) {
             return Api::fail(404, 'No application found for that code. Check the code and try again.');
         }
+        Requirements::syncDocuments($a);
+        $docs = Requirements::applicableDocs($a->documents()->get());
         return response()->json([
             'ref' => $a->ref,
-            'status' => Requirements::overallStatus($a, $a->documents),
+            'status' => Requirements::overallStatus($a, $docs),
             'updatedAt' => Requirements::ms($a->touched_at),
             'cleared' => (bool) $a->cleared_at,
-            'documents' => $a->documents->map(fn ($d) => [
+            'documents' => $docs->map(fn ($d) => [
                 'type' => $d->type, 'name' => Requirements::docName($d->type), 'status' => $d->status,
             ])->all(),
         ]);
