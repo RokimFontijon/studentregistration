@@ -9,11 +9,18 @@ class Requirement extends Model
 {
     public $timestamps = false;
 
-    protected $fillable = ['key', 'name', 'purpose', 'checklist', 'accepts', 'active', 'for_all', 'sort_order'];
+    protected $fillable = ['key', 'name', 'purpose', 'checklist', 'accepts', 'active', 'for_all', 'sort_order', 'kind', 'required', 'applicant_id', 'created_at'];
 
     protected $casts = [
         'checklist' => 'array',
         'active' => 'boolean',
         'for_all' => 'boolean',
+        'required' => 'boolean',
+        'created_at' => 'datetime',
     ];
+
+    public function applicant()
+    {
+        return $this->belongsTo(Applicant::class);
+    }
 }

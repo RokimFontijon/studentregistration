@@ -63,7 +63,7 @@ class RequirementsFlowTest extends TestCase
 
     public function test_config_lists_the_required_documents_from_the_database(): void
     {
-        $this->getJson('/api/config')->assertOk()->assertJsonCount(5, 'documents');
+        $this->getJson('/api/config')->assertOk()->assertJsonCount(4, 'documents');
     }
 
     public function test_student_api_needs_login(): void
@@ -77,7 +77,7 @@ class RequirementsFlowTest extends TestCase
             'name' => 'Maria Santos', 'program' => 'BS Information Technology', 'email' => 'Maria@Test.local', 'password' => 'password123',
         ])->assertCreated();
         $this->assertMatchesRegularExpression('/^PUPC-\d{2}-0001$/', $res->json('ref'));
-        $this->assertDatabaseCount('documents', 5);
+        $this->assertDatabaseCount('documents', 4);
         $this->assertDatabaseHas('users', ['email' => 'maria@test.local', 'role' => 'student']);
     }
 
@@ -155,13 +155,13 @@ class RequirementsFlowTest extends TestCase
         $u = $this->student();
         $reg = $this->registrar();
         $first = $this->actingAs($u)->getJson('/api/my/application')->assertOk();
-        $first->assertJsonPath('progress.total', 5)->assertJsonPath('progress.percent', 0);
+        $first->assertJsonPath('progress.total', 4)->assertJsonPath('progress.percent', 0);
 
         $this->verifyOne($reg, $u, 'psa')->assertOk();
         $this->upload($u, 'medical')->assertOk();
         $app = $this->actingAs($u)->getJson('/api/my/application')->assertOk();
         $app->assertJsonPath('progress.verified', 1)->assertJsonPath('progress.submitted', 1)
-            ->assertJsonPath('progress.missing', 3)->assertJsonPath('progress.percent', 20);
+            ->assertJsonPath('progress.missing', 2)->assertJsonPath('progress.percent', 25);
     }
 
     public function test_student_can_remove_a_file_uploaded_by_mistake(): void
@@ -185,30 +185,129 @@ class RequirementsFlowTest extends TestCase
         $this->upload($u, 'form137')->assertOk();
     }
 
-    public function test_photo_requirement_only_accepts_images(): void
+    private function request(User $reg, ?User $u, string $name, bool $required = true, string $accepts = 'any')
     {
-        $u = $this->student();
-        $this->actingAs($u)->post('/api/my/documents/photo', ['file' => $this->pdf()], ['Accept' => 'application/json'])
-            ->assertStatus(400)->assertJson(['error' => 'This requirement needs a JPG or PNG image.']);
-        $this->upload($u, 'photo')->assertOk();
+        return $this->actingAs($reg)->postJson('/api/registrar/requests', [
+            'applicantId' => $u?->applicant->id, 'name' => $name, 'instructions' => 'Latest copy, with the seal',
+            'required' => $required, 'accepts' => $accepts,
+        ]);
     }
 
-    public function test_a_requirement_added_later_shows_up_and_must_be_verified_before_clearance(): void
+    private function keyFor(User $u, string $name): string
+    {
+        return Requirement::where('name', $name)->where('active', true)->where('kind', '!=', 'main')->where(fn ($q) => $q->whereNull('applicant_id')->orWhere('applicant_id', $u->applicant->id))->value('key');
+    }
+
+    public function test_id_photo_is_no_longer_a_default_requirement(): void
+    {
+        $u = $this->student();
+        $this->actingAs($u)->post('/api/my/documents/photo', ['file' => $this->png()], ['Accept' => 'application/json'])->assertStatus(404);
+    }
+
+    public function test_other_requirements_start_empty(): void
+    {
+        $u = $this->student();
+        $docs = $this->actingAs($u)->getJson('/api/my/application')->assertOk()->json('documents');
+        $this->assertSame(['main'], array_values(array_unique(array_column($docs, 'kind'))));
+    }
+
+    public function test_registrar_can_request_an_image_only_document_from_one_student(): void
+    {
+        $u = $this->student();
+        $other = $this->student('Jerome Villanueva', 'jerome@test.local');
+        $reg = $this->registrar();
+        $this->request($reg, $u, '2x2 ID Photo', true, 'image')->assertCreated();
+
+        $app = $this->actingAs($u)->getJson('/api/my/application')->assertOk();
+        $app->assertJsonPath('progress.total', 5)->assertJsonPath('documents.4.kind', 'request')->assertJsonPath('documents.4.required', true);
+        $this->assertStringContainsString('2x2 ID Photo', $app->json('notices.0.message'));
+        $this->actingAs($other)->getJson('/api/my/application')->assertJsonPath('progress.total', 4);
+
+        $key = $this->keyFor($u, '2x2 ID Photo');
+        $this->actingAs($u)->post("/api/my/documents/{$key}", ['file' => $this->pdf()], ['Accept' => 'application/json'])
+            ->assertStatus(400)->assertJson(['error' => 'This requirement needs a JPG or PNG image.']);
+        $this->upload($u, $key)->assertOk();
+        // Another student cannot upload to it.
+        $this->upload($other, $key)->assertStatus(404);
+    }
+
+    public function test_required_request_holds_up_clearance_and_optional_does_not(): void
     {
         $u = $this->student();
         $reg = $this->registrar();
-        foreach (['form137', 'psa', 'goodmoral', 'medical'] as $type) {
+        $this->request($reg, $u, 'Barangay Clearance', true)->assertCreated();
+        $this->request($reg, $u, 'Certificate of Awards', false)->assertCreated();
+        foreach (Requirements::typeKeys() as $type) {
+            $this->verifyOne($reg, $u, $type)->assertOk()->assertJsonPath('cleared', false);
+        }
+        $this->actingAs($u)->getJson('/api/my/application')->assertJsonPath('progress.total', 5)->assertJsonPath('progress.percent', 80);
+        $this->verifyOne($reg, $u, $this->keyFor($u, 'Barangay Clearance'))->assertOk()->assertJsonPath('cleared', true);
+    }
+
+    public function test_cancelling_the_last_required_request_clears_the_student(): void
+    {
+        $u = $this->student();
+        $reg = $this->registrar();
+        $this->request($reg, $u, 'Barangay Clearance', true)->assertCreated();
+        foreach (Requirements::typeKeys() as $type) {
             $this->verifyOne($reg, $u, $type)->assertOk();
         }
-        Requirement::create(['key' => 'nbi', 'name' => 'NBI Clearance', 'purpose' => 'Police clearance', 'checklist' => ['Valid', 'Readable'], 'sort_order' => 6]);
-        Requirements::flush();
+        $id = $this->actingAs($reg)->getJson('/api/registrar/requests')->assertOk()->assertJsonCount(1)->json('0.id');
+        $this->actingAs($reg)->deleteJson("/api/registrar/requests/{$id}")->assertOk();
+        $this->actingAs($u)->getJson('/api/my/application')->assertJsonPath('status.label', 'Cleared for enrollment');
+        $this->actingAs($reg)->getJson('/api/registrar/requests')->assertJsonCount(0);
+    }
 
+    public function test_request_to_all_students_reaches_everyone_not_yet_cleared(): void
+    {
+        $a = $this->student('Maria Santos', 'maria@test.local');
+        $b = $this->student('Jerome Villanueva', 'jerome@test.local');
+        $reg = $this->registrar();
+        $this->request($reg, null, 'NBI Clearance', true)->assertCreated();
+        foreach ([$a, $b] as $u) {
+            $this->actingAs($u)->getJson('/api/my/application')->assertJsonPath('progress.total', 5)->assertJsonPath('documents.4.name', 'NBI Clearance');
+        }
+        // Students who register later get it too.
+        $c = $this->student('Ana Cruz', 'ana@test.local');
+        $this->actingAs($c)->getJson('/api/my/application')->assertJsonPath('progress.total', 5);
+        // It is not shown as a main requirement on the register page.
+        $this->getJson('/api/config')->assertJsonCount(4, 'documents');
+    }
+
+    public function test_request_needs_a_name_and_a_required_choice(): void
+    {
+        $u = $this->student();
+        $reg = $this->registrar();
+        $this->actingAs($reg)->postJson('/api/registrar/requests', ['applicantId' => $u->applicant->id, 'name' => 'x', 'required' => true])->assertStatus(400);
+        $this->actingAs($reg)->postJson('/api/registrar/requests', ['applicantId' => $u->applicant->id, 'name' => 'Barangay Clearance'])->assertStatus(400);
+        $this->actingAs($u)->postJson('/api/registrar/requests', ['name' => 'Barangay Clearance', 'required' => true])->assertStatus(403);
+    }
+
+    public function test_student_can_add_and_remove_an_other_document(): void
+    {
+        $u = $this->student();
+        $this->actingAs($u)->post('/api/my/other-documents', ['name' => 'Transfer Credential', 'note' => 'From my old school', 'file' => $this->pdf()], ['Accept' => 'application/json'])
+            ->assertCreated();
         $app = $this->actingAs($u)->getJson('/api/my/application')->assertOk();
-        $app->assertJsonPath('progress.total', 6);
+        $app->assertJsonPath('documents.4.kind', 'student')->assertJsonPath('documents.4.required', false)
+            ->assertJsonPath('documents.4.status', 'submitted')->assertJsonPath('progress.total', 4);
 
-        $this->verifyOne($reg, $u, 'photo')->assertOk()->assertJsonPath('cleared', false);
-        $this->actingAs($u)->getJson('/api/my/application')->assertJsonPath('status.label', 'Documents needed')->assertJsonPath('clearance', null);
-        $this->verifyOne($reg, $u, 'nbi')->assertOk()->assertJsonPath('cleared', true);
+        $this->actingAs($this->registrar())->getJson('/api/registrar/queue')->assertJsonCount(1)->assertJsonPath('0.docName', 'Transfer Credential');
+
+        $key = $app->json('documents.4.type');
+        $stored = $u->applicant->documents()->where('type', $key)->value('stored_name');
+        $this->actingAs($u)->deleteJson("/api/my/documents/{$key}")->assertOk();
+        Storage::disk('local')->assertMissing('uploads/' . $stored);
+        $this->actingAs($u)->getJson('/api/my/application')->assertJsonCount(4, 'documents');
+    }
+
+    public function test_student_added_document_needs_a_name_and_a_real_file(): void
+    {
+        $u = $this->student();
+        $this->actingAs($u)->post('/api/my/other-documents', ['name' => 'ab', 'file' => $this->pdf()], ['Accept' => 'application/json'])->assertStatus(400);
+        $fake = UploadedFile::fake()->createWithContent('x.pdf', 'not a pdf');
+        $this->actingAs($u)->post('/api/my/other-documents', ['name' => 'Affidavit', 'file' => $fake], ['Accept' => 'application/json'])->assertStatus(400);
+        $this->assertSame(0, Requirement::where('kind', 'student')->count());
     }
 
     public function test_public_tracker_shows_status_only(): void
@@ -252,6 +351,19 @@ class RequirementsFlowTest extends TestCase
         $this->upload($a, 'form137')->assertOk();
         $this->actingAs($a)->get('/api/my/documents/form137/file')->assertOk();
         $this->actingAs($b)->getJson('/api/my/documents/form137/file')->assertStatus(404);
+    }
+
+    public function test_registrar_can_open_one_students_page_with_their_history(): void
+    {
+        $u = $this->student();
+        $this->student('Jerome Villanueva', 'jerome@test.local');
+        $this->upload($u, 'psa')->assertOk();
+        $reg = $this->registrar();
+        $res = $this->actingAs($reg)->getJson('/api/registrar/applicants/' . $u->applicant->id)->assertOk();
+        $res->assertJsonPath('name', 'Maria Santos')->assertJsonCount(4, 'documents')->assertJsonPath('history.0.message', 'Uploaded PSA Birth Certificate');
+        $this->assertCount(2, $res->json('history'));
+        $this->actingAs($reg)->getJson('/api/registrar/applicants/999')->assertStatus(404);
+        $this->actingAs($u)->getJson('/api/registrar/applicants/' . $u->applicant->id)->assertStatus(403);
     }
 
     public function test_registrar_can_change_the_deadline(): void

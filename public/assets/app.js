@@ -58,7 +58,7 @@ function api(path, opts) {
 
 /* ---------- state ---------- */
 var cfg = null, me = null, seq = 0;
-var R = { queue: [], applicants: [], audit: [], summary: null, selId: null, checks: {}, q: '', more: true };
+var R = { queue: [], applicants: [], audit: [], requests: [], reqFor: null, detail: null, filter: 'all', summary: null, selId: null, checks: {}, q: '', more: true };
 var trackRef = '', trackResult = null, trackError = '';
 
 function currentView() {
@@ -117,6 +117,25 @@ function registerHTML() {
 }
 
 /* ---------- views: student ---------- */
+/* One requirement row on the student page. Main and other requirements share it. */
+function docRow(d) {
+  var label = d.status === 'returned' ? 'Upload corrected copy' : d.status === 'missing' ? 'Upload' : 'Replace file';
+  var accept = d.accepts === 'image' ? '.jpg,.jpeg,.png,image/jpeg,image/png' : '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png';
+  var act = d.status === 'verified' ? '' :
+    '<label class="btn sm file-btn' + (d.status === 'missing' || d.status === 'returned' ? ' primary' : '') + '" for="up-' + d.type + '">' + label +
+    '</label><input class="hidden-input" type="file" id="up-' + d.type + '" data-up="' + d.type + '" accept="' + accept + '">' +
+    (d.removable || (d.kind === 'student' && d.status !== 'verified') ? '<button class="btn sm danger" type="button" data-remove="' + d.type + '" data-name="' + esc(d.name) + '"' + (d.kind === 'student' ? ' data-own="1"' : '') + '>Remove</button>' : '');
+  var file = d.fileName
+    ? '<span class="small"><a href="/api/my/documents/' + d.type + '/file" target="_blank" rel="noopener">' + esc(d.fileName) + '</a> <span class="muted">&middot; ' + size(d.size) + ' &middot; uploaded ' + esc(fmt(d.submittedAt)) + '</span></span>'
+    : '';
+  var hint = d.accepts === 'image' ? ' JPG or PNG image only.' : '';
+  var tag = d.kind === 'main' ? '' : ' ' + pill(d.required ? 'Required' : 'Optional', d.required ? 'warn' : 'idle') +
+    (d.kind === 'student' ? ' <span class="muted small">Added by you</span>' : '');
+  return '<div class="doc"><div class="meta"><span class="doc-title"><b>' + esc(d.name) + '</b>' + tag + '</span><span class="muted small">' + esc(d.purpose + (hint && d.purpose && !/[.!?]$/.test(d.purpose) ? '.' : '') + (hint ? (d.purpose ? ' ' : '') + hint.trim() : '')) + '</span>' + file + '</div>' +
+    '<div class="act">' + docPill(d.status) + act + '</div>' +
+    (d.status === 'returned' ? '<div class="note"><b>Registrar remarks:</b> ' + esc(d.remarks) + '</div>' : '') + '</div>';
+}
+
 function studentHTML(a) {
   var h = '<section class="panel"><div class="row between start">' +
     '<div class="col tight grow"><h1 class="sm">' + esc(a.name) + '</h1><p class="muted">' + esc(a.program) + ' &middot; ' + esc(a.email) + '</p></div>' +
@@ -130,21 +149,24 @@ function studentHTML(a) {
       '<p class="small muted">Issued ' + esc(fmtDate(a.clearance.issuedAt)) + '. Show this slip, or your reference code, at enrollment.</p></section>';
   }
 
-  h += '<section class="panel"><h2>Your requirements</h2><div class="docs">' + a.documents.map(function (d) {
-    var label = d.status === 'returned' ? 'Upload corrected copy' : d.status === 'missing' ? 'Upload' : 'Replace file';
-    var accept = d.accepts === 'image' ? '.jpg,.jpeg,.png,image/jpeg,image/png' : '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png';
-    var act = d.status === 'verified' ? '' :
-      '<label class="btn sm file-btn' + (d.status === 'missing' || d.status === 'returned' ? ' primary' : '') + '" for="up-' + d.type + '">' + label +
-      '</label><input class="hidden-input" type="file" id="up-' + d.type + '" data-up="' + d.type + '" accept="' + accept + '">' +
-      (d.removable ? '<button class="btn sm danger" type="button" data-remove="' + d.type + '" data-name="' + esc(d.name) + '">Remove</button>' : '');
-    var file = d.fileName
-      ? '<span class="small"><a href="/api/my/documents/' + d.type + '/file" target="_blank" rel="noopener">' + esc(d.fileName) + '</a> <span class="muted">&middot; ' + size(d.size) + ' &middot; uploaded ' + esc(fmt(d.submittedAt)) + '</span></span>'
-      : '';
-    var hint = d.accepts === 'image' ? ' JPG or PNG image only.' : '';
-    return '<div class="doc"><div class="meta"><b>' + esc(d.name) + '</b><span class="muted small">' + esc(d.purpose) + esc(hint ? (d.purpose ? ' ' : '') + hint.trim() : '') + '</span>' + file + '</div>' +
-      '<div class="act">' + docPill(d.status) + act + '</div>' +
-      (d.status === 'returned' ? '<div class="note"><b>Registrar remarks:</b> ' + esc(d.remarks) + '</div>' : '') + '</div>';
-  }).join('') + '</div><p class="muted small">Accepted files: PDF, JPG or PNG, up to 5 MB each. Uploaded the wrong file? Use Remove, it works from any device you log in on.</p></section>';
+  var main = a.documents.filter(function (d) { return d.kind === 'main'; });
+  var other = a.documents.filter(function (d) { return d.kind !== 'main'; });
+  h += '<section class="panel"><h2>Your requirements</h2><div class="docs">' + main.map(docRow).join('') + '</div>' +
+    '<p class="muted small">Accepted files: PDF, JPG or PNG, up to 5 MB each. Uploaded the wrong file? Use Remove, it works from any device you log in on.</p></section>';
+
+  h += '<section class="panel"><h2>Other requirements</h2>' +
+    (other.length
+      ? '<div class="docs">' + other.map(docRow).join('') + '</div>'
+      : '<div class="empty">No other requirements right now. If the registrar needs anything else from you, it will show up here.</div>') +
+    '<p class="muted small">Only <b>Required</b> items count toward your progress and clearance. Optional items never hold up your clearance.</p>' +
+    '<details class="add-other"><summary class="btn sm">Add other document</summary>' +
+    '<form class="col snug" data-form="other" novalidate>' +
+    '<p class="muted small">Have something the registrar may need, like a transfer credential or an affidavit? Add it here. It goes to the review queue as an optional document.</p>' +
+    '<div class="field"><label for="o-name">What is this document?</label><input type="text" id="o-name" maxlength="80" placeholder="e.g. Barangay Clearance" required></div>' +
+    '<div class="field"><label for="o-note">Note for the registrar (optional)</label><textarea id="o-note" maxlength="300" placeholder="e.g. Requested by my adviser"></textarea></div>' +
+    '<div class="field"><label for="o-file">File</label><input type="file" id="o-file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required></div>' +
+    '<p class="form-error" id="o-err" role="alert"></p>' +
+    '<div><button class="btn primary sm" type="submit">Upload document</button></div></form></details></section>';
 
   if (a.risk.length) {
     h += '<section class="panel"><div class="row">' + pill('Action needed', 'warn') + '</div><p>' + a.risk.map(esc).join('. ') + '. Upload what is missing so the registrar can finish your clearance.</p></section>';
@@ -167,32 +189,54 @@ function renderStudent(s) {
 }
 
 /* ---------- views: registrar ---------- */
-function loadRegistrar() {
+// The registrar desk is split into tabs, each with one job. The tab lives in the URL:
+// #registrar (overview), #registrar/queue, #registrar/applicants, #registrar/applicants/<id>,
+// #registrar/requests, #registrar/activity. So Back works and a link can be shared.
+var TABS = [['overview', 'Overview'], ['queue', 'Review queue'], ['applicants', 'Applicants'], ['requests', 'Document requests'], ['activity', 'Activity']];
+
+function regRoute() {
+  var parts = location.hash.replace('#', '').split('/');
+  var tab = TABS.some(function (t) { return t[0] === parts[1]; }) ? parts[1] : 'overview';
+  var id = tab === 'applicants' && /^\d+$/.test(parts[2] || '') ? Number(parts[2]) : null;
+  return { tab: tab, id: id };
+}
+
+function loadRegistrar(route) {
   return Promise.all([
     api('/registrar/summary'), api('/registrar/queue'),
     api('/registrar/applicants' + (R.q ? '?q=' + encodeURIComponent(R.q) : '')),
-    api('/registrar/audit?limit=15')
+    api('/registrar/audit?limit=15'), api('/registrar/requests'),
+    route.id ? api('/registrar/applicants/' + route.id) : Promise.resolve(null)
   ]).then(function (r) {
-    R.summary = r[0]; R.queue = r[1]; R.applicants = r[2]; R.audit = r[3]; R.more = r[3].length === 15;
+    R.summary = r[0]; R.queue = r[1]; R.applicants = r[2]; R.audit = r[3]; R.more = r[3].length === 15; R.requests = r[4]; R.detail = r[5];
     if (!R.queue.some(function (i) { return i.id === R.selId; })) R.selId = R.queue.length ? R.queue[0].id : null;
   });
 }
 
+/* Applicant filters on the Applicants tab. */
+var FILTERS = [
+  ['all', 'All', function () { return true; }],
+  ['risk', 'At risk', function (a) { return !a.clearedAt && a.risk.length > 0; }],
+  ['waiting', 'Waiting on student', function (a) { return a.status.label === 'Waiting on student'; }],
+  ['review', 'Under review', function (a) { return a.status.label === 'Under review'; }],
+  ['cleared', 'Cleared', function (a) { return !!a.clearedAt; }]
+];
+function filterFn() { return (FILTERS.filter(function (f) { return f[0] === R.filter; })[0] || FILTERS[0])[2]; }
+
+function statusCell(a) {
+  return a.clearedAt ? pill('Cleared', 'ok')
+    : a.risk.length ? pill('At risk', 'warn') + a.risk.map(function (t) { return '<span class="why">' + esc(t) + '</span>'; }).join('')
+    : pill(a.status.label, a.status.tone);
+}
+
 function applicantRows(list) {
+  list = list.filter(filterFn());
   if (!list.length) return '<tr><td colspan="5"><div class="empty">No applicants match.</div></td></tr>';
   return list.map(function (a) {
-    var st = a.clearedAt ? pill('Cleared', 'ok')
-      : a.risk.length ? pill('At risk', 'warn') + a.risk.map(function (t) { return '<span class="why">' + esc(t) + '</span>'; }).join('')
-      : pill(a.status.label, a.status.tone);
-    var act = '<span class="muted small">None needed</span>';
-    if (a.risk.length) {
-      act = a.remindedAt && Date.now() - a.remindedAt < DAY
-        ? '<span class="small muted">Reminder sent ' + esc(fmt(a.remindedAt)) + '</span>'
-        : '<button class="btn sm" type="button" data-act="remind" data-id="' + a.id + '">Send reminder</button>';
-    }
-    return '<tr><td><b>' + esc(a.name) + '</b><br><span class="mono muted small">' + esc(a.ref) + '</span><br><span class="muted small">' + esc(a.program) + '</span></td>' +
+    return '<tr><td><a class="strong-link" href="#registrar/applicants/' + a.id + '">' + esc(a.name) + '</a><br><span class="mono muted small">' + esc(a.ref) + '</span><br><span class="muted small">' + esc(a.program) + '</span></td>' +
       '<td><div class="dots">' + a.documents.map(function (d) { return '<i class="' + tone(d.status) + '" title="' + esc(d.name + ': ' + STATUS[d.status][0]) + '"></i>'; }).join('') + '</div><span class="small muted">' + a.progress.verified + ' of ' + a.progress.total + ' verified</span></td>' +
-      '<td>' + esc(agoText(a.touchedAt)) + '<br><span class="muted small">' + esc(fmt(a.touchedAt)) + '</span></td><td>' + st + '</td><td>' + act + '</td></tr>';
+      '<td>' + esc(agoText(a.touchedAt)) + '<br><span class="muted small">' + esc(fmt(a.touchedAt)) + '</span></td><td>' + statusCell(a) + '</td>' +
+      '<td><a class="btn sm" href="#registrar/applicants/' + a.id + '">Open</a></td></tr>';
   }).join('');
 }
 
@@ -208,7 +252,8 @@ function reviewPanel() {
   var spec = { checklist: cur.checklist || [] };
   var cs = R.checks[cur.id] = R.checks[cur.id] || spec.checklist.map(function () { return false; });
   return '<section class="panel" id="review"><div class="col tight"><h2>' + esc(cur.docName) + '</h2>' +
-    '<p class="muted small">' + esc(cur.name) + ' &middot; ' + esc(cur.program) + ' &middot; <span class="mono">' + esc(cur.ref) + '</span></p>' +
+    '<p class="muted small"><a href="#registrar/applicants/' + cur.applicantId + '">' + esc(cur.name) + '</a> &middot; ' + esc(cur.program) + ' &middot; <span class="mono">' + esc(cur.ref) + '</span></p>' +
+    (cur.kind !== 'main' && cur.purpose ? '<p class="small">' + (cur.kind === 'student' ? 'Student’s note: ' : 'Your instructions: ') + esc(cur.purpose) + '</p>' : '') +
     '<p class="small">File: <b>' + esc(cur.fileName) + '</b> (' + size(cur.size) + ') &middot; uploaded ' + esc(fmt(cur.submittedAt)) + '</p>' +
     '<div class="row"><a class="btn sm" href="/api/registrar/documents/' + cur.id + '/file" target="_blank" rel="noopener">Open file</a>' +
     '<a class="btn sm" href="/api/registrar/documents/' + cur.id + '/file?download=1">Download</a></div></div><hr class="hr">' +
@@ -222,22 +267,130 @@ function reviewPanel() {
     '<button class="btn danger" type="button" data-act="return" id="btn-return" disabled>Send back with remarks</button></div></div></section>';
 }
 
-function registrarHTML() {
+/* The "Request a document" form, for one student (on their page) or for everyone (on the Requests tab). */
+function requestForm(who) {
+  return '<form class="col snug req-form" data-form="request" novalidate><h3>Request a document from ' + esc(who) + '</h3>' +
+    '<div class="field"><label for="q-name">Document name</label><input type="text" id="q-name" maxlength="80" placeholder="e.g. Barangay Clearance or 2x2 ID Photo" required></div>' +
+    '<div class="field"><label for="q-inst">Instructions for the student (optional)</label><textarea id="q-inst" maxlength="300" placeholder="e.g. Latest copy, with the barangay seal"></textarea></div>' +
+    '<fieldset class="field"><legend>Is it required?</legend>' +
+    '<label><input type="radio" name="q-required" value="1" checked> Required: counts toward progress and must be verified before clearance</label>' +
+    '<label><input type="radio" name="q-required" value="0"> Optional: does not hold up clearance</label></fieldset>' +
+    '<div class="field"><label for="q-accepts">Accepted files</label><select id="q-accepts"><option value="any">PDF, JPG or PNG</option><option value="image">JPG or PNG image only (for photos)</option></select></div>' +
+    '<p class="form-error" id="q-err" role="alert"></p>' +
+    '<div class="row"><button class="btn primary sm" type="submit">Send request</button><button class="btn sm" type="button" data-act="close-request">Cancel</button></div></form>';
+}
+
+function requestItems(list, withStudent) {
+  return '<ul class="requests">' + list.map(function (q) {
+    var c = q.counts, target = q.forAll ? 'All students'
+      : '<a href="#registrar/applicants/' + q.applicantId + '">' + esc(q.student.name) + '</a> <span class="mono muted small">' + esc(q.student.ref) + '</span>';
+    return '<li><div class="col tight grow"><span><b>' + esc(q.name) + '</b> ' + pill(q.required ? 'Required' : 'Optional', q.required ? 'warn' : 'idle') + '</span>' +
+      (withStudent ? '<span class="small">' + target + '</span>' : '') + (q.instructions ? '<span class="muted small">' + esc(q.instructions) + '</span>' : '') +
+      '<span class="muted small">' + c.verified + ' verified &middot; ' + c.submitted + ' in review &middot; ' + c.returned + ' sent back &middot; ' + c.missing + ' not uploaded</span></div>' +
+      '<button class="btn sm danger" type="button" data-act="cancel-request" data-id="' + q.id + '" data-name="' + esc(q.name) + '">Cancel request</button></li>';
+  }).join('') + '</ul>';
+}
+
+/* ----- tab: Overview ----- */
+function overviewHTML() {
   var s = R.summary;
-  return '<section class="intro"><h1>Registrar desk</h1><p class="lede">Review documents oldest first. Verify a document only after every checklist item is confirmed. Otherwise send it back with remarks.</p></section>' +
-    '<div class="row between start"><dl class="stats"><div><dd>' + s.inQueue + '</dd><dt>In review queue</dt></div><div><dd>' + s.atRisk + '</dd><dt>At risk</dt></div><div><dd>' + s.cleared + '</dd><dt>Cleared</dt></div><div><dd>' + s.applicants + '</dd><dt>Applicants</dt></div></dl>' +
-    '<form class="deadline-form" data-form="deadline"><div class="field"><label for="deadline">Document deadline</label><input type="date" id="deadline" value="' + esc(s.deadline) + '" required></div><button class="btn sm" type="submit">Save deadline</button></form></div>' +
-    '<div class="split"><section class="panel"><div class="row between"><h2>Review queue</h2><span class="muted small">Oldest first</span></div>' +
+  var cards = [
+    ['#registrar/queue', '', s.inQueue, 'In review queue', 'Documents waiting for you'],
+    ['#registrar/applicants', 'risk', s.atRisk, 'At risk', 'Near the deadline or idle 14+ days'],
+    ['#registrar/applicants', 'cleared', s.cleared, 'Cleared', 'Clearance slip issued'],
+    ['#registrar/applicants', 'all', s.applicants, 'Applicants', 'Everyone who registered']
+  ];
+  var oldest = R.queue.slice(0, 3), risky = R.applicants.filter(FILTERS[1][2]).slice(0, 5);
+  return '<div class="stat-cards">' + cards.map(function (c) {
+    return '<a class="stat-card" href="' + c[0] + '"' + (c[1] ? ' data-filter="' + c[1] + '"' : '') + '><b>' + c[2] + '</b><span>' + c[3] + '</span><small>' + c[4] + '</small></a>';
+  }).join('') + '</div>' +
+    '<div class="grid2"><section class="panel"><div class="row between"><h2>Waiting longest</h2><a class="small" href="#registrar/queue">Open review queue</a></div>' +
+    (oldest.length ? '<ul class="queue">' + oldest.map(function (i) {
+      return '<li><a class="qitem" href="#registrar/queue" data-sel="' + i.id + '"><b>' + esc(i.docName) + '</b><span>' + esc(i.name) + ' &middot; <span class="mono">' + esc(i.ref) + '</span></span><span>Waiting since ' + esc(fmt(i.submittedAt)) + ' (' + esc(agoText(i.submittedAt)) + ')</span></a></li>';
+    }).join('') + '</ul>' : '<div class="empty">Nothing to review right now.</div>') + '</section>' +
+    '<section class="panel"><div class="row between"><h2>Needs a follow-up</h2><a class="small" href="#registrar/applicants" data-filter="risk">See all at risk</a></div>' +
+    (risky.length ? '<ul class="follow">' + risky.map(function (a) {
+      return '<li><a href="#registrar/applicants/' + a.id + '"><b>' + esc(a.name) + '</b> <span class="mono muted small">' + esc(a.ref) + '</span></a>' + a.risk.map(function (t) { return '<span class="why">' + esc(t) + '</span>'; }).join('') + '</li>';
+    }).join('') + '</ul>' : '<div class="empty">No one is at risk.</div>') + '</section></div>' +
+    '<section class="panel"><h2>Document deadline</h2><p class="muted small">Students with documents still needed within 7 days of this date are flagged At risk.</p>' +
+    '<form class="deadline-form" data-form="deadline"><div class="field"><label for="deadline">Deadline</label><input type="date" id="deadline" value="' + esc(s.deadline) + '" required></div><button class="btn sm" type="submit">Save deadline</button></form></section>';
+}
+
+/* ----- tab: Review queue ----- */
+function queueHTML() {
+  return '<div class="split"><section class="panel"><div class="row between"><h2>Review queue</h2><span class="muted small">Oldest first</span></div>' +
     (R.queue.length
       ? '<ul class="queue">' + R.queue.map(function (i) {
-        return '<li><button type="button" class="qitem" data-act="select" data-id="' + i.id + '" aria-current="' + (i.id === R.selId) + '"><b>' + esc(i.docName) + '</b><span>' + esc(i.name) + ' &middot; <span class="mono">' + esc(i.ref) + '</span></span><span>Waiting since ' + esc(fmt(i.submittedAt)) + ' (' + esc(agoText(i.submittedAt)) + ')</span></button></li>';
+        return '<li><button type="button" class="qitem" data-act="select" data-id="' + i.id + '" aria-current="' + (i.id === R.selId) + '"><b>' + esc(i.docName) + (i.kind === 'main' ? '' : ' <span class="muted small">(' + (i.kind === 'student' ? 'added by student, ' : '') + (i.required ? 'required' : 'optional') + ')</span>') + '</b><span>' + esc(i.name) + ' &middot; <span class="mono">' + esc(i.ref) + '</span></span><span>Waiting since ' + esc(fmt(i.submittedAt)) + ' (' + esc(agoText(i.submittedAt)) + ')</span></button></li>';
       }).join('') + '</ul>'
-      : '<div class="empty">The queue is clear. New uploads will appear here.</div>') + '</section>' + reviewPanel() + '</div>' +
-    '<section class="col snug"><div class="row between"><h2>Applicants</h2><input class="search" type="search" id="search" placeholder="Search name, code or email" aria-label="Search applicants" value="' + esc(R.q) + '"></div>' +
-    '<div class="tablewrap"><table><thead><tr><th>Applicant</th><th>Documents</th><th>Last activity</th><th>Status</th><th>Action</th></tr></thead><tbody id="applicant-rows">' + applicantRows(R.applicants) + '</tbody></table></div>' +
-    '<p class="muted small">An applicant is flagged At risk when documents are still needed within 7 days of the ' + esc(fmtDeadline(s.deadline)) + ' deadline, or when nothing has happened for 14 days or more.</p></section>' +
-    '<section class="panel"><h2>Audit trail</h2><ul class="audit" id="audit-list">' + (R.audit.length ? auditItems(R.audit) : '<li><span>No activity yet.</span></li>') + '</ul>' +
+      : '<div class="empty">The queue is clear. New uploads will appear here.</div>') + '</section>' + reviewPanel() + '</div>';
+}
+
+/* ----- tab: Applicants ----- */
+function applicantsHTML() {
+  return '<section class="col snug"><div class="row between"><div class="chips" role="group" aria-label="Filter applicants">' + FILTERS.map(function (f) {
+    var n = R.applicants.filter(f[2]).length;
+    return '<button type="button" class="chip" data-act="filter" data-f="' + f[0] + '" aria-pressed="' + (R.filter === f[0]) + '">' + f[1] + ' <span>' + n + '</span></button>';
+  }).join('') + '</div><input class="search" type="search" id="search" placeholder="Search name, code or email" aria-label="Search applicants" value="' + esc(R.q) + '"></div>' +
+    '<div class="tablewrap"><table><thead><tr><th>Applicant</th><th>Documents</th><th>Last activity</th><th>Status</th><th></th></tr></thead><tbody id="applicant-rows">' + applicantRows(R.applicants) + '</tbody></table></div>' +
+    '<p class="muted small">An applicant is flagged At risk when documents are still needed within 7 days of the ' + esc(fmtDeadline(R.summary.deadline)) + ' deadline, or when nothing has happened for 14 days or more.</p></section>';
+}
+
+/* ----- one student's page ----- */
+function studentDetailHTML(a) {
+  var canRemind = a.risk.length && !a.clearedAt && !(a.remindedAt && Date.now() - a.remindedAt < DAY);
+  var mine = R.requests.filter(function (q) { return q.applicantId === a.id; });
+  var docRowR = function (d) {
+    var tag = d.kind === 'main' ? '' : ' ' + pill(d.required ? 'Required' : 'Optional', d.required ? 'warn' : 'idle') + (d.kind === 'student' ? ' <span class="muted small">Added by student</span>' : '');
+    var file = d.fileName ? '<span class="small"><a href="/api/registrar/documents/' + d.id + '/file" target="_blank" rel="noopener">' + esc(d.fileName) + '</a> <span class="muted">&middot; ' + size(d.size) + ' &middot; uploaded ' + esc(fmt(d.submittedAt)) + '</span></span>' : '';
+    var act = d.status === 'submitted' ? '<a class="btn sm primary" href="#registrar/queue" data-sel="' + d.id + '">Review</a>' : '';
+    return '<div class="doc"><div class="meta"><span class="doc-title"><b>' + esc(d.name) + '</b>' + tag + '</span>' + (d.kind !== 'main' && d.purpose ? '<span class="muted small">' + esc(d.purpose) + '</span>' : '') + file + '</div>' +
+      '<div class="act">' + docPill(d.status) + act + '</div>' + (d.status === 'returned' ? '<div class="note"><b>Your remarks:</b> ' + esc(d.remarks) + '</div>' : '') + '</div>';
+  };
+  return '<a class="back" href="#registrar/applicants">&larr; All applicants</a>' +
+    '<section class="panel"><div class="row between start"><div class="col tight grow"><h1 class="sm">' + esc(a.name) + '</h1>' +
+    '<p class="muted">' + esc(a.program) + ' &middot; ' + esc(a.email) + ' &middot; <span class="mono">' + esc(a.ref) + '</span></p></div><div class="status-box">' + statusCell(a) + '</div></div>' +
+    progressHTML(a) +
+    '<div class="row">' + (a.clearedAt ? '' : '<button class="btn sm" type="button" data-act="request" data-id="' + a.id + '">Request a document</button>') +
+    (canRemind ? '<button class="btn sm" type="button" data-act="remind" data-id="' + a.id + '">Send reminder</button>'
+      : a.remindedAt ? '<span class="small muted">Reminder sent ' + esc(fmt(a.remindedAt)) + '</span>' : '') + '</div>' +
+    (R.reqFor === a.id ? requestForm(a.name) : '') + '</section>' +
+    '<section class="panel"><h2>Documents</h2><div class="docs">' + a.documents.map(docRowR).join('') + '</div></section>' +
+    (mine.length ? '<section class="panel"><h2>Requests for this student</h2>' + requestItems(mine, false) + '</section>' : '') +
+    '<section class="panel"><h2>History</h2><ul class="audit">' + (a.history.length ? auditItems(a.history) : '<li><span>No activity yet.</span></li>') + '</ul></section>';
+}
+
+/* ----- tab: Document requests ----- */
+function requestsHTML() {
+  return '<section class="panel" id="requests"><div class="row between"><h2>Document requests</h2>' +
+    (R.reqFor === 'all' ? '' : '<button class="btn sm" type="button" data-act="request" data-id="all">Request from all students</button>') + '</div>' +
+    '<p class="muted small">To ask one student, open them from the Applicants tab and use Request a document.</p>' +
+    (R.reqFor === 'all' ? requestForm('every student not yet cleared') : '') +
+    (R.requests.length ? requestItems(R.requests, true) : '<div class="empty">No extra documents requested.</div>') + '</section>';
+}
+
+/* ----- tab: Activity ----- */
+function activityHTML() {
+  return '<section class="panel"><h2>Audit trail</h2><ul class="audit" id="audit-list">' + (R.audit.length ? auditItems(R.audit) : '<li><span>No activity yet.</span></li>') + '</ul>' +
     '<div id="audit-more">' + (R.more ? '<button class="btn sm" type="button" data-act="more-audit">Show older entries</button>' : '') + '</div></section>';
+}
+
+function registrarHTML() {
+  var rt = regRoute(), s = R.summary;
+  var badge = { queue: s.inQueue, applicants: s.atRisk, requests: R.requests.length };
+  var tabs = '<nav class="tabs" aria-label="Registrar desk">' + TABS.map(function (t) {
+    var n = badge[t[0]];
+    return '<a href="#registrar' + (t[0] === 'overview' ? '' : '/' + t[0]) + '"' + (t[0] === rt.tab ? ' aria-current="page"' : '') + '>' + t[1] +
+      (n ? ' <span class="badge' + (t[0] === 'applicants' ? ' warn' : '') + '" title="' + (t[0] === 'applicants' ? 'At risk' : '') + '">' + n + '</span>' : '') + '</a>';
+  }).join('') + '</nav>';
+  var body;
+  if (rt.id) body = R.detail ? studentDetailHTML(R.detail) : '<div class="empty">Applicant not found.</div>';
+  else if (rt.tab === 'queue') body = queueHTML();
+  else if (rt.tab === 'applicants') body = applicantsHTML();
+  else if (rt.tab === 'requests') body = requestsHTML();
+  else if (rt.tab === 'activity') body = activityHTML();
+  else body = overviewHTML();
+  return '<section class="intro"><h1>Registrar desk</h1></section>' + tabs + body;
 }
 
 function syncReview() {
@@ -246,15 +399,26 @@ function syncReview() {
   if (rb) rb.disabled = !r || r.value.trim().length < 5;
 }
 
+// Redraws the registrar page from what is already loaded (no new requests).
+function redrawRegistrar() { app.innerHTML = registrarHTML(); syncReview(); }
+
 function renderRegistrar(s) {
-  return loadRegistrar().then(function () {
+  return loadRegistrar(regRoute()).then(function () {
     if (s !== seq) return;
-    app.innerHTML = registrarHTML();
-    syncReview();
+    redrawRegistrar();
   });
 }
 
 /* ---------- views: public tracker ---------- */
+// Progress line for the tracker. Only required documents count, like on the student page.
+function bar(docs) {
+  var req = docs.filter(function (d) { return d.required !== false; });
+  var done = req.filter(function (d) { return d.status === 'verified'; }).length;
+  var pct = req.length ? Math.round(done / req.length * 100) : 0;
+  return '<progress class="progress" max="100" value="' + pct + '" aria-label="Requirements verified">' + pct + '%</progress>' +
+    '<p class="small muted">' + done + ' of ' + req.length + ' required documents verified</p>';
+}
+
 function trackerHTML() {
   var h = '<section class="intro"><h1>Track your application</h1><p class="lede">Enter a reference code to see where each document stands. This page shows status only. No names, files or remarks are shown.</p></section>' +
     '<form class="panel" data-form="track" novalidate><div class="field"><label for="t-code">Reference code</label><input type="text" id="t-code" placeholder="PUPC-26-0001" autocapitalize="characters" autocomplete="off" value="' + esc(trackRef) + '"></div>' +
@@ -304,21 +468,37 @@ function guard(btn, promise, ok, onError) {
 document.addEventListener('click', function (e) {
   var rm = e.target.closest('[data-remove]');
   if (rm) {
-    if (!window.confirm('Remove your uploaded file for ' + rm.dataset.name + '? You can upload a new one afterwards.')) return;
+    var ask = rm.dataset.own
+      ? 'Remove ' + rm.dataset.name + ' from your other documents?'
+      : 'Remove your uploaded file for ' + rm.dataset.name + '? You can upload a new one afterwards.';
+    if (!window.confirm(ask)) return;
     guard(rm, api('/my/documents/' + rm.dataset.remove, { method: 'DELETE' }), function () {
       toast('File removed. You can upload a new one.'); return render();
     }, function (x) { toast(x.message, true); if (x.status === 409 || x.status === 401) render(); });
     return;
   }
+  var link = e.target.closest('a[data-filter], a[data-sel]');
+  if (link) {
+    if (link.dataset.filter) R.filter = link.dataset.filter;
+    if (link.dataset.sel) R.selId = Number(link.dataset.sel);
+    // Same address: the browser fires no hashchange, so redraw here.
+    if (location.hash === link.getAttribute('href')) { e.preventDefault(); redrawRegistrar(); }
+    return;
+  }
   var b = e.target.closest('[data-act]'); if (!b) return;
   var act = b.dataset.act;
   if (act === 'logout') {
-    api('/auth/logout', { method: 'POST' }).catch(function () {}).then(function () { me = null; R.selId = null; R.checks = {}; location.hash = '#login'; render(); });
+    api('/auth/logout', { method: 'POST' }).catch(function () {}).then(function () { me = null; R.selId = null; R.checks = {}; R.reqFor = null; location.hash = '#login'; render(); });
   } else if (act === 'retry') render();
   else if (act === 'copy') {
     (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(b.dataset.ref) : Promise.reject())
       .then(function () { toast('Reference code copied.'); }, function () { toast('Select the code and copy it by hand.', true); });
-  } else if (act === 'select') { R.selId = Number(b.dataset.id); app.innerHTML = registrarHTML(); syncReview(); }
+  } else if (act === 'select') { R.selId = Number(b.dataset.id); redrawRegistrar(); }
+  else if (act === 'filter') {
+    R.filter = b.dataset.f;
+    var tb = $('#applicant-rows'); if (tb) tb.innerHTML = applicantRows(R.applicants);
+    Array.prototype.forEach.call(document.querySelectorAll('[data-act=filter]'), function (c) { c.setAttribute('aria-pressed', String(c === b)); });
+  }
   else if (act === 'verify') {
     guard(b, api('/registrar/documents/' + R.selId + '/verify', { method: 'POST', body: { checks: R.checks[R.selId] } }), function (r) {
       delete R.checks[R.selId];
@@ -331,6 +511,16 @@ document.addEventListener('click', function (e) {
     });
   } else if (act === 'remind') {
     guard(b, api('/registrar/applicants/' + b.dataset.id + '/remind', { method: 'POST' }), function () { toast('Reminder sent to the student.'); return render(); });
+  } else if (act === 'request') {
+    R.reqFor = b.dataset.id === 'all' ? 'all' : Number(b.dataset.id);
+    redrawRegistrar();
+    var qf = $('.req-form'); if (qf) qf.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    var qn = $('#q-name'); if (qn) qn.focus({ preventScroll: true });
+  } else if (act === 'close-request') {
+    R.reqFor = null; redrawRegistrar();
+  } else if (act === 'cancel-request') {
+    if (!window.confirm('Cancel the request for ' + b.dataset.name + '? Files already uploaded are kept, but it will no longer count.')) return;
+    guard(b, api('/registrar/requests/' + b.dataset.id, { method: 'DELETE' }), function () { toast('Request cancelled.'); return render(); });
   } else if (act === 'more-audit') {
     guard(b, api('/registrar/audit?limit=15&offset=' + R.audit.length), function (rows) {
       R.audit = R.audit.concat(rows); R.more = rows.length === 15;
@@ -359,6 +549,24 @@ document.addEventListener('submit', function (e) {
     guard(btn, api('/registrar/settings', { method: 'PUT', body: { deadline: $('#deadline').value } }), function (r) {
       cfg.deadline = r.deadline; toast('Deadline saved.'); return render();
     });
+  } else if (f === 'other') {
+    var oerr = $('#o-err'), ofile = $('#o-file').files[0]; oerr.textContent = '';
+    if (!ofile) { oerr.textContent = 'Choose a file to upload.'; return; }
+    if (ofile.size > 5 * 1024 * 1024) { oerr.textContent = 'That file is over 5 MB. Choose a smaller scan.'; return; }
+    var ofd = new FormData();
+    ofd.append('name', $('#o-name').value); ofd.append('note', $('#o-note').value); ofd.append('file', ofile);
+    guard(btn, api('/my/other-documents', { method: 'POST', form: ofd }), function () {
+      toast('Added. The document joined the registrar review queue.'); return render();
+    }, function (x) { oerr.textContent = x.message; if (x.status === 401) { me = null; render(); } });
+  } else if (f === 'request') {
+    var qerr = $('#q-err'); qerr.textContent = '';
+    var req = $('input[name="q-required"]:checked');
+    guard(btn, api('/registrar/requests', { method: 'POST', body: {
+      applicantId: R.reqFor === 'all' ? null : R.reqFor, name: $('#q-name').value, instructions: $('#q-inst').value,
+      required: req ? req.value === '1' : true, accepts: $('#q-accepts').value } }), function () {
+      toast(R.reqFor === 'all' ? 'Request sent to every student not yet cleared.' : 'Request sent. The student is notified.');
+      R.reqFor = null; return render();
+    }, function (x) { qerr.textContent = x.message; if (x.status === 401) { me = null; render(); } });
   } else if (f === 'track') {
     trackRef = $('#t-code').value.trim().toUpperCase(); trackResult = null; trackError = '';
     guard(btn, api('/track/' + encodeURIComponent(trackRef)).then(function (r) { trackResult = r; }, function (x) { trackError = x.message; if (x.status === 429) throw x; }),
@@ -396,7 +604,7 @@ document.addEventListener('input', function (e) {
   }
 });
 
-window.addEventListener('hashchange', function () { render(); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', function () { R.reqFor = null; render(); window.scrollTo(0, 0); });
 
 /* ---------- boot ---------- */
 function refreshMe() { return api('/me').then(function (r) { me = r.user; }); }

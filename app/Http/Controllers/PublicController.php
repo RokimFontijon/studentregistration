@@ -40,6 +40,7 @@ class PublicController extends Controller
             'cleared' => (bool) $a->cleared_at,
             'documents' => $docs->map(fn ($d) => [
                 'type' => $d->type, 'name' => Requirements::docName($d->type), 'status' => $d->status,
+                'required' => Requirements::spec($d->type)['required'] ?? true,
             ])->all(),
         ]);
     }

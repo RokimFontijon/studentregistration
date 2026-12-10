@@ -6,17 +6,17 @@ use App\Models\Applicant;
 use App\Models\AuditLog;
 use App\Models\Document;
 use App\Models\Notice;
+use App\Models\Requirement;
 use App\Models\Setting;
 use App\Support\Api;
 use App\Support\Files;
 use App\Support\Requirements;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class RegistrarController extends Controller
 {
-    private const SYSTEM = ['role' => 'system', 'name' => 'System'];
-
     private function allApplicants(): array
     {
         $dl = Setting::deadline();
@@ -49,6 +49,9 @@ class RegistrarController extends Controller
             'applicantId' => $d->applicant_id, 'ref' => $d->applicant->ref, 'program' => $d->applicant->program,
             'name' => $d->applicant->user->name, 'docName' => Requirements::docName($d->type),
             'checklist' => Requirements::spec($d->type)['checklist'] ?? [],
+            'kind' => Requirements::spec($d->type)['kind'] ?? 'main',
+            'required' => Requirements::spec($d->type)['required'] ?? true,
+            'purpose' => Requirements::spec($d->type)['purpose'] ?? '',
         ])->values()->all());
     }
 
@@ -67,6 +70,22 @@ class RegistrarController extends Controller
             });
         }
         return response()->json($list->sortBy('touchedAt')->values()->all());
+    }
+
+    /** One student's page: their documents and their own history from the audit trail. */
+    public function showApplicant(int $id)
+    {
+        $a = Applicant::with(['user', 'documents'])->find($id);
+        if (!$a) {
+            return Api::fail(404, 'Applicant not found.');
+        }
+        Requirements::syncDocuments($a);
+        $a->load('documents');
+        $dto = Requirements::applicantDto($a, $a->documents, Setting::deadline());
+        $dto['history'] = AuditLog::where('applicant_id', $a->id)->orderByDesc('created_at')->orderByDesc('id')->limit(50)->get()
+            ->map(fn ($r) => ['id' => $r->id, 'ts' => Requirements::ms($r->created_at), 'role' => $r->actor_role, 'actor' => $r->actor_name, 'message' => $r->message])
+            ->all();
+        return response()->json($dto);
     }
 
     public function documentFile(Request $request, int $id)
@@ -100,19 +119,7 @@ class RegistrarController extends Controller
             $a->bump();
             AuditLog::record($user, $a, 'Marked ' . Requirements::docName($d->type) . ' Verified');
             Notice::send($a->id, Requirements::docName($d->type) . ' was verified.');
-
-            // Flowchart: every requirement verified? -> cleared for enrollment, clearance slip issued
-            Requirements::syncDocuments($a);
-            $docs = Requirements::applicableDocs($a->documents()->get());
-            $cleared = false;
-            if ($docs->isNotEmpty() && $docs->every(fn ($x) => $x->status === 'verified')) {
-                $n = $docs->count();
-                $a->update(['cleared_at' => now()]);
-                AuditLog::record(self::SYSTEM, $a, "All {$n} requirements verified. Cleared for enrollment, clearance slip issued");
-                Notice::send($a->id, "All {$n} requirements are verified. You are cleared for enrollment. Your clearance slip is ready.");
-                $cleared = true;
-            }
-            return ['cleared' => $cleared];
+            return ['cleared' => Requirements::clearIfDone($a)];
         });
 
         if (!empty($out['conflict'])) {
@@ -174,6 +181,111 @@ class RegistrarController extends Controller
             Notice::send($a->id, 'Reminder from the registrar: please submit '
                 . ($need ? implode(', ', $need) : 'your remaining requirements') . ' before ' . Setting::deadlineValue() . '.');
             AuditLog::record($user, $a, 'Sent a reminder to the student');
+        });
+        return response()->json(['ok' => true]);
+    }
+
+    /** Active "Request a document" items, newest first. */
+    public function requests()
+    {
+        $rows = Requirement::with('applicant.user')->where('kind', 'request')->where('active', true)->orderByDesc('id')->get();
+        $docs = Document::whereIn('type', $rows->pluck('key'))->get(['type', 'status'])->groupBy('type');
+        return response()->json($rows->map(function ($r) use ($docs) {
+            $st = $docs->get($r->key, collect())->countBy('status');
+            return [
+                'id' => $r->id, 'name' => $r->name, 'instructions' => $r->purpose ?? '', 'required' => $r->required,
+                'accepts' => $r->accepts, 'forAll' => $r->for_all, 'createdAt' => Requirements::ms($r->created_at),
+                'applicantId' => $r->applicant_id,
+                'student' => $r->applicant ? ['name' => $r->applicant->user->name, 'ref' => $r->applicant->ref] : null,
+                'counts' => [
+                    'missing' => $st->get('missing', 0), 'submitted' => $st->get('submitted', 0),
+                    'returned' => $st->get('returned', 0), 'verified' => $st->get('verified', 0),
+                ],
+            ];
+        })->values()->all());
+    }
+
+    /** Registrar asks one student (applicantId) or every student not yet cleared (no applicantId) for a document. */
+    public function storeRequest(Request $request)
+    {
+        $name = is_string($request->input('name')) ? trim($request->input('name')) : '';
+        $instructions = is_string($request->input('instructions')) ? trim($request->input('instructions')) : '';
+        $required = $request->input('required');
+        $accepts = $request->input('accepts', 'any');
+        $applicantId = $request->input('applicantId');
+
+        if (mb_strlen($name) < 3 || mb_strlen($name) > 80) {
+            return Api::fail(400, 'Enter the document name (3 to 80 characters).');
+        }
+        if (mb_strlen($instructions) > 300) {
+            return Api::fail(400, 'Keep the instructions under 300 characters.');
+        }
+        if (!is_bool($required)) {
+            return Api::fail(400, 'Choose Required or Optional.');
+        }
+        if (!in_array($accepts, ['any', 'image'], true)) {
+            return Api::fail(400, 'Choose which files to accept.');
+        }
+        $one = null;
+        if ($applicantId !== null) {
+            $one = is_int($applicantId) ? Applicant::find($applicantId) : null;
+            if (!$one) {
+                return Api::fail(404, 'Applicant not found.');
+            }
+            if ($one->cleared_at) {
+                return Api::fail(409, 'This student is already cleared for enrollment.');
+            }
+        }
+
+        $user = $request->user();
+        $r = DB::transaction(function () use ($name, $instructions, $required, $accepts, $one, $user) {
+            $r = Requirement::create([
+                'key' => 'req-' . Str::lower(Str::random(10)), 'name' => $name, 'purpose' => $instructions,
+                'checklist' => Requirements::REQUEST_CHECKLIST, 'accepts' => $accepts, 'active' => true,
+                'for_all' => !$one, 'applicant_id' => $one?->id, 'kind' => 'request', 'required' => $required,
+                'sort_order' => 1000, 'created_at' => now(),
+            ]);
+            Requirements::flush();
+            $tag = $required ? 'required' : 'optional';
+            $msg = "The registrar is asking for {$name} ({$tag})." . ($instructions !== '' ? " {$instructions}" : '');
+            if ($one) {
+                Document::create(['applicant_id' => $one->id, 'type' => $r->key]);
+                $one->bump();
+                Notice::send($one->id, $msg);
+                AuditLog::record($user, $one, "Requested {$name} ({$tag})");
+            } else {
+                Requirements::syncDocuments();
+                foreach (Applicant::whereNull('cleared_at')->pluck('id') as $id) {
+                    Notice::send($id, $msg);
+                }
+                AuditLog::record($user, null, "Requested {$name} ({$tag}) from every student not yet cleared");
+            }
+            return $r;
+        });
+        return response()->json(['ok' => true, 'id' => $r->id], 201);
+    }
+
+    /** Cancels a request. Uploaded files are kept for the record but no longer count. */
+    public function cancelRequest(Request $request, int $id)
+    {
+        $r = Requirement::where('kind', 'request')->where('active', true)->find($id);
+        if (!$r) {
+            return Api::fail(404, 'Request not found.');
+        }
+        $user = $request->user();
+        DB::transaction(function () use ($r, $user) {
+            $r->update(['active' => false]);
+            Requirements::flush();
+            $ids = Document::where('type', $r->key)->pluck('applicant_id');
+            foreach (Applicant::whereIn('id', $ids)->get() as $a) {
+                // A cancelled required document may have been the last thing holding up clearance.
+                Requirements::clearIfDone($a);
+            }
+            $one = $r->applicant_id ? Applicant::find($r->applicant_id) : null;
+            if ($one) {
+                Notice::send($one->id, "The registrar no longer needs {$r->name}.");
+            }
+            AuditLog::record($user, $one, "Cancelled the request for {$r->name}");
         });
         return response()->json(['ok' => true]);
     }

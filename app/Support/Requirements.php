@@ -3,7 +3,9 @@
 namespace App\Support;
 
 use App\Models\Applicant;
+use App\Models\AuditLog;
 use App\Models\Document;
+use App\Models\Notice;
 use App\Models\Requirement;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -39,23 +41,37 @@ class Requirements
         self::$catalog = null;
     }
 
+    public const MAX_STUDENT_ADDED = 10;
+
+    /** Checklists for "other" documents, since the registrar or student only gives a name. */
+    public const REQUEST_CHECKLIST = ['Matches what the registrar asked for', 'File is clear and readable'];
+    public const STUDENT_CHECKLIST = ['File is clear and readable', 'Document is relevant to the student’s application'];
+
     private static function shape(Requirement $r): array
     {
         return [
             'type' => $r->key, 'name' => $r->name, 'purpose' => $r->purpose ?? '',
             'checklist' => $r->checklist ?? [], 'accepts' => $r->accepts,
+            'kind' => $r->kind ?? 'main', 'required' => (bool) ($r->required ?? true),
         ];
     }
 
-    /** What every student is asked for: active requirements marked for all students. */
+    /** The main requirements every student sees on the register page (Form 137, PSA, ...). */
     public static function types(): array
     {
-        return self::catalog()->filter(fn ($r) => $r->active && $r->for_all)->map(fn ($r) => self::shape($r))->values()->all();
+        return self::catalog()->filter(fn ($r) => $r->active && $r->for_all && ($r->kind ?? 'main') === 'main')
+            ->map(fn ($r) => self::shape($r))->values()->all();
     }
 
     public static function typeKeys(): array
     {
         return array_column(self::types(), 'type');
+    }
+
+    /** Every active requirement given to all students: the main ones plus registrar requests sent to everyone. */
+    public static function syncKeys(): array
+    {
+        return self::catalog()->filter(fn ($r) => $r->active && $r->for_all)->keys()->all();
     }
 
     /** Every active requirement, including ones asked from specific students only. */
@@ -90,7 +106,7 @@ class Requirements
      */
     public static function syncDocuments(?Applicant $only = null): void
     {
-        $keys = self::typeKeys();
+        $keys = self::syncKeys();
         $applicants = $only ? collect([$only]) : Applicant::whereNull('cleared_at')->get(['id', 'cleared_at']);
         $applicants = $applicants->filter(fn ($a) => !$a->cleared_at);
         if ($applicants->isEmpty() || !$keys) {
@@ -133,7 +149,7 @@ class Requirements
         if ($idle >= self::STALL_DAYS) {
             $reasons[] = "No activity for {$idle} days";
         }
-        $need = $docs->filter(fn ($d) => in_array($d->status, ['missing', 'returned'], true))->count();
+        $need = self::requiredDocs($docs)->filter(fn ($d) => in_array($d->status, ['missing', 'returned'], true))->count();
         $left = (int) ceil(($deadline->getTimestamp() - $now->getTimestamp()) / self::DAY);
         if ($need && $left <= self::DEADLINE_WINDOW) {
             $word = $need > 1 ? 'documents' : 'document';
@@ -165,12 +181,40 @@ class Requirements
         return $c ? $c->getTimestamp() * 1000 : null;
     }
 
+    /** Only required documents count for progress, risk and clearance. Optional ones never block. */
+    public static function requiredDocs(Collection $docs): Collection
+    {
+        return $docs->filter(fn ($d) => self::spec($d->type)['required'] ?? true)->values();
+    }
+
+    /**
+     * Flowchart: every required document verified? -> cleared for enrollment, clearance slip issued.
+     * Call inside a transaction after anything that can finish a student's requirements.
+     */
+    public static function clearIfDone(Applicant $a): bool
+    {
+        if ($a->cleared_at) {
+            return false;
+        }
+        self::syncDocuments($a);
+        $docs = self::requiredDocs(self::applicableDocs($a->documents()->get()));
+        if ($docs->isEmpty() || !$docs->every(fn ($x) => $x->status === 'verified')) {
+            return false;
+        }
+        $n = $docs->count();
+        $a->update(['cleared_at' => now()]);
+        AuditLog::record(['role' => 'system', 'name' => 'System'], $a, "All {$n} required documents verified. Cleared for enrollment, clearance slip issued");
+        Notice::send($a->id, "All {$n} required documents are verified. You are cleared for enrollment. Your clearance slip is ready.");
+        return true;
+    }
+
     public static function docDto(Document $d): array
     {
         $spec = self::spec($d->type);
         return [
             'id' => $d->id, 'type' => $d->type, 'name' => self::docName($d->type), 'status' => $d->status,
             'purpose' => $spec['purpose'] ?? '', 'accepts' => $spec['accepts'] ?? 'any',
+            'kind' => $spec['kind'] ?? 'main', 'required' => $spec['required'] ?? true,
             'fileName' => $d->original_name, 'size' => $d->size,
             'submittedAt' => self::ms($d->submitted_at), 'reviewedAt' => self::ms($d->reviewed_at),
             'remarks' => $d->status === 'returned' ? $d->remarks : null,
@@ -180,6 +224,7 @@ class Requirements
 
     public static function progress(Applicant $a, Collection $docs): array
     {
+        $docs = self::requiredDocs($docs);
         $total = $docs->count();
         $verified = $docs->where('status', 'verified')->count();
         return [
