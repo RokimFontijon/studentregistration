@@ -58,7 +58,7 @@ function api(path, opts) {
 
 /* ---------- state ---------- */
 var cfg = null, me = null, seq = 0;
-var R = { queue: [], applicants: [], audit: [], requests: [], reqFor: null, detail: null, filter: 'all', summary: null, selId: null, checks: {}, q: '', more: true };
+var R = { queue: [], applicants: [], audit: [], requests: [], reqFor: null, detail: null, filter: 'all', docFilter: 'all', summary: null, selId: null, checks: {}, q: '', more: true };
 var trackRef = '', trackResult = null, trackError = '';
 
 function currentView() {
@@ -189,22 +189,27 @@ function renderStudent(s) {
 }
 
 /* ---------- views: registrar ---------- */
-// The registrar desk is split into tabs, each with one job. The tab lives in the URL:
+// The registrar desk has a sidebar; each page has one job. The page lives in the URL:
 // #registrar (overview), #registrar/queue, #registrar/applicants, #registrar/applicants/<id>,
+// #registrar/docs/<type> (one table per document, e.g. only PSA), #registrar/docs/other,
 // #registrar/requests, #registrar/activity. So Back works and a link can be shared.
-var TABS = [['overview', 'Overview'], ['queue', 'Review queue'], ['applicants', 'Applicants'], ['requests', 'Document requests'], ['activity', 'Activity']];
+var TABS = [['overview', 'Overview'], ['queue', 'Review queue'], ['applicants', 'Applicants'], ['docs', 'Documents'], ['requests', 'Document requests'], ['activity', 'Activity']];
 
 function regRoute() {
   var parts = location.hash.replace('#', '').split('/');
   var tab = TABS.some(function (t) { return t[0] === parts[1]; }) ? parts[1] : 'overview';
   var id = tab === 'applicants' && /^\d+$/.test(parts[2] || '') ? Number(parts[2]) : null;
-  return { tab: tab, id: id };
+  var doc = null;
+  if (tab === 'docs') {
+    doc = parts[2] === 'other' || cfg.documents.some(function (d) { return d.type === parts[2]; }) ? parts[2] : cfg.documents[0].type;
+  }
+  return { tab: tab, id: id, doc: doc };
 }
 
 function loadRegistrar(route) {
   return Promise.all([
     api('/registrar/summary'), api('/registrar/queue'),
-    api('/registrar/applicants' + (R.q ? '?q=' + encodeURIComponent(R.q) : '')),
+    api('/registrar/applicants' + (R.q && route.tab === 'applicants' ? '?q=' + encodeURIComponent(R.q) : '')),
     api('/registrar/audit?limit=15'), api('/registrar/requests'),
     route.id ? api('/registrar/applicants/' + route.id) : Promise.resolve(null)
   ]).then(function (r) {
@@ -360,6 +365,47 @@ function studentDetailHTML(a) {
     '<section class="panel"><h2>History</h2><ul class="audit">' + (a.history.length ? auditItems(a.history) : '<li><span>No activity yet.</span></li>') + '</ul></section>';
 }
 
+/* ----- page: one document type (e.g. every student's PSA in one table) ----- */
+var DOC_FILTERS = [['all', 'All'], ['submitted', 'In review'], ['returned', 'Sent back'], ['verified', 'Verified'], ['missing', 'Not uploaded']];
+
+function docsFor(type) {
+  var rows = [];
+  R.applicants.forEach(function (a) {
+    a.documents.forEach(function (d) {
+      if (type === 'other' ? d.kind !== 'main' : d.type === type) rows.push({ a: a, d: d });
+    });
+  });
+  return rows;
+}
+
+function docsHTML(type) {
+  var other = type === 'other';
+  var title = other ? 'Other documents' : (cfg.documents.filter(function (d) { return d.type === type; })[0] || {}).name;
+  var all = docsFor(type);
+  var rows = all.filter(function (r) { return R.docFilter === 'all' || r.d.status === R.docFilter; });
+  // Oldest uploads first, so the ones waiting longest are on top.
+  rows.sort(function (x, y) { return (x.d.submittedAt || Infinity) - (y.d.submittedAt || Infinity); });
+  var chips = '<div class="chips" role="group" aria-label="Filter by status">' + DOC_FILTERS.map(function (f) {
+    var n = all.filter(function (r) { return f[0] === 'all' || r.d.status === f[0]; }).length;
+    return '<button type="button" class="chip" data-act="doc-filter" data-f="' + f[0] + '" aria-pressed="' + (R.docFilter === f[0]) + '">' + f[1] + ' <span>' + n + '</span></button>';
+  }).join('') + '</div>';
+  var body = rows.length ? rows.map(function (r) {
+    var a = r.a, d = r.d;
+    var file = d.fileName ? '<a href="/api/registrar/documents/' + d.id + '/file" target="_blank" rel="noopener">' + esc(d.fileName) + '</a><br><span class="muted small">' + size(d.size) + '</span>' : '<span class="muted">None</span>';
+    var act = d.status === 'submitted'
+      ? '<a class="btn sm primary" href="#registrar/queue" data-sel="' + d.id + '">Review</a>'
+      : '<a class="btn sm" href="#registrar/applicants/' + a.id + '">Open student</a>';
+    return '<tr><td><a class="strong-link" href="#registrar/applicants/' + a.id + '">' + esc(a.name) + '</a><br><span class="mono muted small">' + esc(a.ref) + '</span></td>' +
+      (other ? '<td><b>' + esc(d.name) + '</b><br>' + pill(d.required ? 'Required' : 'Optional', d.required ? 'warn' : 'idle') + (d.kind === 'student' ? ' <span class="muted small">Added by student</span>' : '') + '</td>' : '') +
+      '<td>' + docPill(d.status) + (d.status === 'returned' && d.remarks ? '<span class="why">' + esc(d.remarks) + '</span>' : '') + '</td>' +
+      '<td>' + file + '</td><td>' + (d.submittedAt ? esc(fmt(d.submittedAt)) + '<br><span class="muted small">' + esc(agoText(d.submittedAt)) + '</span>' : '<span class="muted">Not yet</span>') + '</td>' +
+      '<td>' + act + '</td></tr>';
+  }).join('') : '<tr><td colspan="' + (other ? 6 : 5) + '"><div class="empty">' + (all.length ? 'No documents match this filter.' : other ? 'No other documents yet.' : 'No students yet.') + '</div></td></tr>';
+  return '<section class="col snug"><h2>' + esc(title) + '</h2>' +
+    '<p class="muted small">' + (other ? 'Documents the registrar requested and documents students added on their own.' : 'This requirement for every student, oldest upload first.') + '</p>' + chips +
+    '<div class="tablewrap"><table><thead><tr><th>Student</th>' + (other ? '<th>Document</th>' : '') + '<th>Status</th><th>File</th><th>Uploaded</th><th></th></tr></thead><tbody>' + body + '</tbody></table></div></section>';
+}
+
 /* ----- tab: Document requests ----- */
 function requestsHTML() {
   return '<section class="panel" id="requests"><div class="row between"><h2>Document requests</h2>' +
@@ -375,22 +421,40 @@ function activityHTML() {
     '<div id="audit-more">' + (R.more ? '<button class="btn sm" type="button" data-act="more-audit">Show older entries</button>' : '') + '</div></section>';
 }
 
+/* Left sidebar of the registrar desk. Badges show where work is waiting. */
+function sidebarHTML(rt) {
+  var s = R.summary;
+  var inReview = function (type) { return docsFor(type).filter(function (r) { return r.d.status === 'submitted'; }).length; };
+  var link = function (href, label, current, n, tone, title) {
+    return '<li><a href="' + href + '"' + (current ? ' aria-current="page"' : '') + '><span>' + esc(label) + '</span>' +
+      (n ? '<span class="badge' + (tone ? ' ' + tone : '') + '"' + (title ? ' title="' + title + '"' : '') + '>' + n + '</span>' : '') + '</a></li>';
+  };
+  return '<aside class="sidebar"><nav aria-label="Registrar desk"><ul>' +
+    link('#registrar', 'Overview', rt.tab === 'overview') +
+    link('#registrar/queue', 'Review queue', rt.tab === 'queue', s.inQueue, '', 'Waiting for review') +
+    link('#registrar/applicants', 'Applicants', rt.tab === 'applicants', s.atRisk, 'warn', 'At risk') +
+    '</ul><p class="side-head">Documents</p><ul>' +
+    cfg.documents.map(function (d) {
+      return link('#registrar/docs/' + d.type, d.name, rt.tab === 'docs' && rt.doc === d.type, inReview(d.type), '', 'In review');
+    }).join('') +
+    link('#registrar/docs/other', 'Other documents', rt.tab === 'docs' && rt.doc === 'other', inReview('other'), '', 'In review') +
+    '</ul><p class="side-head">Records</p><ul>' +
+    link('#registrar/requests', 'Document requests', rt.tab === 'requests', R.requests.length) +
+    link('#registrar/activity', 'Activity', rt.tab === 'activity') +
+    '</ul></nav></aside>';
+}
+
 function registrarHTML() {
-  var rt = regRoute(), s = R.summary;
-  var badge = { queue: s.inQueue, applicants: s.atRisk, requests: R.requests.length };
-  var tabs = '<nav class="tabs" aria-label="Registrar desk">' + TABS.map(function (t) {
-    var n = badge[t[0]];
-    return '<a href="#registrar' + (t[0] === 'overview' ? '' : '/' + t[0]) + '"' + (t[0] === rt.tab ? ' aria-current="page"' : '') + '>' + t[1] +
-      (n ? ' <span class="badge' + (t[0] === 'applicants' ? ' warn' : '') + '" title="' + (t[0] === 'applicants' ? 'At risk' : '') + '">' + n + '</span>' : '') + '</a>';
-  }).join('') + '</nav>';
+  var rt = regRoute();
   var body;
   if (rt.id) body = R.detail ? studentDetailHTML(R.detail) : '<div class="empty">Applicant not found.</div>';
+  else if (rt.tab === 'docs') body = docsHTML(rt.doc);
   else if (rt.tab === 'queue') body = queueHTML();
   else if (rt.tab === 'applicants') body = applicantsHTML();
   else if (rt.tab === 'requests') body = requestsHTML();
   else if (rt.tab === 'activity') body = activityHTML();
   else body = overviewHTML();
-  return '<section class="intro"><h1>Registrar desk</h1></section>' + tabs + body;
+  return '<div class="desk">' + sidebarHTML(rt) + '<div class="desk-main"><h1 class="sm">Registrar desk</h1>' + body + '</div></div>';
 }
 
 function syncReview() {
@@ -400,7 +464,12 @@ function syncReview() {
 }
 
 // Redraws the registrar page from what is already loaded (no new requests).
-function redrawRegistrar() { app.innerHTML = registrarHTML(); syncReview(); }
+function redrawRegistrar() {
+  app.innerHTML = registrarHTML(); syncReview();
+  // On phones the sidebar is a sideways strip: keep the current page visible in it.
+  var cur = $('.sidebar a[aria-current="page"]'), side = $('.sidebar');
+  if (cur && side && side.scrollWidth > side.clientWidth) side.scrollLeft = cur.offsetLeft - (side.clientWidth - cur.offsetWidth) / 2;
+}
 
 function renderRegistrar(s) {
   return loadRegistrar(regRoute()).then(function () {
@@ -494,6 +563,7 @@ document.addEventListener('click', function (e) {
     (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(b.dataset.ref) : Promise.reject())
       .then(function () { toast('Reference code copied.'); }, function () { toast('Select the code and copy it by hand.', true); });
   } else if (act === 'select') { R.selId = Number(b.dataset.id); redrawRegistrar(); }
+  else if (act === 'doc-filter') { R.docFilter = b.dataset.f; redrawRegistrar(); }
   else if (act === 'filter') {
     R.filter = b.dataset.f;
     var tb = $('#applicant-rows'); if (tb) tb.innerHTML = applicantRows(R.applicants);
@@ -604,7 +674,7 @@ document.addEventListener('input', function (e) {
   }
 });
 
-window.addEventListener('hashchange', function () { R.reqFor = null; render(); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', function () { R.reqFor = null; R.docFilter = 'all'; render(); window.scrollTo(0, 0); });
 
 /* ---------- boot ---------- */
 function refreshMe() { return api('/me').then(function (r) { me = r.user; }); }
